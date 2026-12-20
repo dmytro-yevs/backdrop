@@ -21,6 +21,7 @@ private struct RenderSettings {
     var imageBlur = 0.0
     var background: Media?
     var layers: [(layer: Layer, media: Media)] = []
+    var touchUp = TouchUp()
     var size = Pipeline.size720
 }
 
@@ -37,6 +38,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var blurStrength: Double { didSet { defaults.set(blurStrength, forKey: "blurStrength"); pushSettings() } }
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
     @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock() } }
+    @Published var touchUp: TouchUp { didSet { touchUp.save(in: defaults); pushSettings() } }
     @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); pushSettings() } }
     @Published var preview: CGImage?
     @Published var stats = ""
@@ -79,6 +81,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         softness = defaults.object(forKey: "softness") as? Double ?? 1.0
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
+        touchUp = TouchUp.saved(in: defaults)
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
         frameInterval = 1 / Double(rate)
@@ -245,7 +248,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func pushSettings() {
-        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, size: outputSize)
+        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, touchUp: touchUp, size: outputSize)
         lock.lock()
         settings = next
         lock.unlock()
@@ -305,7 +308,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 background = .blur(radius: Float(16 + current.blurStrength * 80) * scale)
             }
             let layers = current.layers.compactMap { item in item.media.current.map { (item.layer, $0) } }
-            guard compositor.render(frame: pixelBuffer, mask: mask, background: background, layers: layers, softness: Float(current.softness) * scale, to: outputBuffer) else { return }
+            guard compositor.render(frame: pixelBuffer, mask: mask, background: background, layers: layers, touchUp: current.touchUp, softness: Float(current.softness) * scale, to: outputBuffer) else { return }
         } else {
             let source = CIImage(cvPixelBuffer: pixelBuffer)
             let frame = source.transformed(by: Self.fillTransform(from: source.extent, to: current.size))

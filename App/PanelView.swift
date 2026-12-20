@@ -56,6 +56,10 @@ struct PanelView: View {
             }
             EffectControls(pipeline: pipeline)
             Divider()
+            TouchUpControls(touchUp: $pipeline.touchUp)
+                .disabled(!pipeline.effectOn)
+                .opacity(pipeline.effectOn ? 1 : 0.5)
+            Divider()
             LayerList(stack: pipeline.layerStack)
                 .disabled(!pipeline.effectOn)
                 .opacity(pipeline.effectOn ? 1 : 0.5)
@@ -135,6 +139,40 @@ struct EffectControls: View {
             control()
                 .labelsHidden()
                 .frame(maxWidth: .infinity, alignment: .trailing)
+        }
+    }
+}
+
+struct TouchUpControls: View {
+    @Binding var touchUp: TouchUp
+
+    var body: some View {
+        VStack(spacing: 10) {
+            HStack {
+                Text("Touch up")
+                Spacer()
+                Toggle("Touch up", isOn: $touchUp.isOn)
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+            }
+            if touchUp.isOn {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    slider("Smooth skin", $touchUp.skin)
+                    slider("Light", $touchUp.light)
+                    slider("Warmth", $touchUp.warmth, from: -1)
+                    slider("Color", $touchUp.color)
+                    slider("Sharpness", $touchUp.sharpness)
+                }
+                .font(.callout)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func slider(_ title: String, _ value: Binding<Double>, from low: Double = 0) -> some View {
+        GridRow {
+            Text(title)
+            Slider(value: value, in: low...1).accessibilityLabel(title)
         }
     }
 }

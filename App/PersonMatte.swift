@@ -6,7 +6,7 @@ import VideoToolbox
 /// Finds the person in each frame with a recurrent matting model. The model remembers earlier frames,
 /// so objects near the person do not jump in and out of the mask. Not thread-safe.
 final class PersonMatte {
-    private static let width = 512, height = 288
+    private static let width = 640, height = 352
     private static let states = ["r1", "r2", "r3", "r4"]
 
     private let model: MLModel

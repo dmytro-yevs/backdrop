@@ -18,8 +18,11 @@ final class Compositor {
         var lensRadius = SIMD2<Float>(0, 0)
         /// Left, top, width and height in the output, as shares of it.
         var area = SIMD4<Float>(0, 0, 1, 1)
+        /// Light, warmth, color and sharpness.
+        var tone = SIMD4<Float>(0, 0, 0, 0)
         var opacity: Float = 1
         var hidesPerson: UInt32 = 0
+        var skin: Float = 0
     }
 
     private static let shrink = 4
@@ -66,7 +69,7 @@ final class Compositor {
     }
 
     /// Returns once `output` is finished. `softness` is in output pixels. Layers are drawn in order.
-    func render(frame: CVPixelBuffer, mask: CVPixelBuffer, background: Background, layers: [(layer: Layer, picture: CVPixelBuffer)], softness: Float, to output: CVPixelBuffer) -> Bool {
+    func render(frame: CVPixelBuffer, mask: CVPixelBuffer, background: Background, layers: [(layer: Layer, picture: CVPixelBuffer)], touchUp: TouchUp, softness: Float, to output: CVPixelBuffer) -> Bool {
         let size = SIMD2(Float(CVPixelBufferGetWidth(output)), Float(CVPixelBufferGetHeight(output)))
         guard let source = texture(frame, .bgra8Unorm_srgb), let coverage = texture(mask, .r16Float),
               let target = texture(output, .bgra8Unorm_srgb, usage: .renderTarget),
@@ -74,10 +77,17 @@ final class Compositor {
         var held: [CVMetalTexture] = [source.owner, coverage.owner, target.owner]
         var person = Self.fill(source.metal, size)
         person.softness = person.scale / size * softness
+        if touchUp.isOn {
+            person.tone = SIMD4(Float(touchUp.light), Float(touchUp.warmth), Float(touchUp.color), Float(touchUp.sharpness))
+            person.skin = Float(touchUp.skin)
+        }
+        // The blurred room is lit like the person; a chosen picture keeps its own colors.
+        var backdropParameters = Parameters()
 
         var backdrop: MTLTexture?, picture: MTLTexture?, pictureParameters = Parameters()
         switch background {
         case .blur(let radius):
+            backdropParameters.tone = person.tone
             backdrop = blur(source.metal, hiding: coverage.metal, person, radius: radius, size, in: buffer)
         case .media(let image, let radius):
             guard let image = texture(image, .bgra8Unorm_srgb) else { return false }
@@ -116,7 +126,7 @@ final class Compositor {
                 draw(drawMedia, [image.metal], parameters)
             }
         }
-        if let backdrop { draw(drawBackdrop, [backdrop], Parameters()) }
+        if let backdrop { draw(drawBackdrop, [backdrop], backdropParameters) }
         if let picture { draw(drawMedia, [picture], pictureParameters) }
         drawLayers(inFront: false)
         draw(drawPerson, [source.metal, coverage.metal], person)
@@ -196,8 +206,10 @@ final class Compositor {
         float2 softness;
         float2 lensRadius;
         float4 area;
+        float4 tone;
         float opacity;
         uint hidesPerson;
+        float skin;
     };
 
     // Shrinks the frame. Pixels that may belong to the person get no weight, so their color does not
@@ -240,9 +252,34 @@ final class Compositor {
         return { float4(place.x * 2 - 1, 1 - place.y * 2, 0, 1), at };
     }
 
-    fragment float4 backdrop(Corner in [[stage_in]], texture2d<float> blurred [[texture(0)]]) {
+    constant float3 lumaWeights = float3(0.2126, 0.7152, 0.0722);
+
+    // Works on linear color.
+    static float3 toned(float3 c, float4 tone) {
+        float luma = max(dot(c, lumaWeights), 1e-4);
+        // Lifts shadows and midtones; white stays white.
+        c *= pow(luma, 1 / (1 + 0.7 * tone.x)) / luma;
+        float3 warm = c * float3(1 + 0.16 * tone.y, 1, 1 - 0.2 * tone.y);
+        c = warm * dot(c, lumaWeights) / max(dot(warm, lumaWeights), 1e-4);
+        float now = dot(c, lumaWeights);
+        // Pale colors gain the most. Already strong ones, as skin in warm light, would turn orange.
+        float most = max3(c.r, c.g, c.b), strength = (most - min3(c.r, c.g, c.b)) / max(most, 1e-4);
+        return saturate(now + (c - now) * (1 + tone.z * 0.8 * (1 - strength) * (1 - strength)));
+    }
+
+    // How likely a color is skin. Skin of every tone has a similar hue and differs mostly in brightness.
+    static float skinness(float3 linear) {
+        float3 c = sqrt(saturate(linear));
+        float y = dot(c, float3(0.299, 0.587, 0.114));
+        float cb = (c.b - y) * 0.564, cr = (c.r - y) * 0.713;
+        float scale = 1 / max(y, 0.15);
+        float2 away = (float2(cb, cr) * scale - float2(-0.13, 0.17)) / float2(0.13, 0.12);
+        return 1 - smoothstep(0.7, 1.4, length(away));
+    }
+
+    fragment float4 backdrop(Corner in [[stage_in]], texture2d<float> blurred [[texture(0)]], constant Parameters &p [[buffer(0)]]) {
         float4 color = blurred.sample(linear, in.at);
-        return float4(color.rgb / max(color.a, 1e-3), 1);
+        return float4(toned(color.rgb / max(color.a, 1e-3), p.tone), 1);
     }
 
     fragment float4 media(Corner in [[stage_in]], texture2d<float> picture [[texture(0)]], constant Parameters &p [[buffer(0)]]) {
@@ -267,7 +304,41 @@ final class Compositor {
                 total += weight;
             }
         }
-        return float4(frame.sample(linear, at).rgb, saturate((coverage / total - 0.15) / 0.7));
+        float person = saturate((coverage / total - 0.25) / 0.65);
+        float3 color = frame.sample(linear, at).rgb;
+        if (person > 0 && (p.skin > 0 || p.tone.w > 0)) {
+            // One set of samples gives an average that stops at edges, for skin, and a plain one, for sharpness.
+            float2 texel = 1 / float2(frame.get_width(), frame.get_height());
+            float reach = frame.get_height() / 1080.0 * 13;
+            float3 own = sqrt(color), soft = own, near = own, wide = own;
+            float softTotal = 1, nearTotal = 1;
+            for (int i = 0; i < 32; i++) {
+                float distance = sqrt((i + 0.5) / 32), angle = i * 2.39996323;
+                float3 other = sqrt(frame.sample(linear, at + float2(cos(angle), sin(angle)) * distance * reach * texel).rgb);
+                float3 change = other - own;
+                float weight = exp(-dot(change, change) * 90);
+                soft += other * weight;
+                softTotal += weight;
+                wide += other;
+                if (i < 6) { near += other; nearTotal += 1; }
+            }
+            soft /= softTotal;
+            // Judged on the average, so single noisy pixels do not flicker in and out.
+            float skin = skinness(wide * wide / (33 * 33));
+            // A share of the texture stays: fully even skin looks like plastic.
+            // Sharpening would also bring out camera noise, so the more of it, the more noise is averaged away first.
+            float calm = max(p.skin * skin * 0.8, p.tone.w * 0.7);
+            float3 smoothed = mix(own, soft, calm);
+            // Fine detail, such as lashes and hair, and wider contrast, which gives a face its shape.
+            // Both are measured on the averaged picture, where the noise is gone but edges remain.
+            float fine = dot(soft - near / nearTotal, lumaWeights), shape = dot(soft - wide / 33, lumaWeights);
+            float edge = smoothstep(0.012, 0.05, abs(shape));
+            float detail = clamp(fine * 1.6, -0.1, 0.1) * edge + clamp(shape * 0.5, -0.06, 0.06) * mix(edge, 1, 0.3);
+            smoothed += detail * p.tone.w * (1 - skin * 0.4);
+            color = saturate(smoothed);
+            color *= color;
+        }
+        return float4(toned(color, p.tone), person);
     }
     """
 }

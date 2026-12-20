@@ -33,11 +33,12 @@ From top to bottom:
    - "Blur" slider: blur strength, or with selected media how much it is blurred, from sharp (default) to strongly blurred. Hidden while no media is selected.
    - "Edge softness" slider. Dimmed while the effect is off.
    - "Frame rate" (15, 24, 30).
-6. Layers: pictures, GIFs or videos on top of the background, the front one first. "+" adds one. Dimmed while the effect is off.
+6. "Touch up" switch, off by default. On shows sliders: "Smooth skin", "Light", "Warmth" (cool to warm), "Color" and "Sharpness". The blurred room gets the same light and color as the person; a chosen picture or video keeps its own. Dimmed while the effect is off.
+7. Layers: pictures, GIFs or videos on top of the background, the front one first. "+" adds one. Dimmed while the effect is off.
    - Each row has a thumbnail, the file name, an eye that hides or shows the layer, and "Remove", which moves Backdrop's copy to the Trash.
    - Clicking a row selects it and shows "Place" (Behind me, In front), move up and down, "Size" and "Opacity". Dragging in the preview moves the selected layer.
    - Videos have no sound. Videos and GIFs repeat.
-7. Footer: status of Backdrop Camera, and the gear and Quit buttons.
+8. Footer: status of Backdrop Camera, and the gear and Quit buttons.
    - Installed: green dot, "Backdrop Camera is ready" and "Choose it as the camera in your video app."
    - Not installed: grey dot, "Backdrop Camera is not installed" and an "Install" button.
    - Waiting for approval: "Approve Backdrop Camera", "Allow Backdrop in System Settings > General > Login Items & Extensions." and an "Open" button.
@@ -52,7 +53,7 @@ Standard macOS Settings with three tabs.
 
 ## Persistence
 
-All choices persist across launches: switch, style, selected image, image blur, camera, frame rate, softness, blur strength and layers.
+All choices persist across launches: switch, style, selected image, image blur, camera, frame rate, softness, blur strength, touch up and layers.
 
 ## Permissions
 
