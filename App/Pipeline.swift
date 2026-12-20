@@ -86,7 +86,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
         touchUp = TouchUp.saved(in: defaults)
-        matteQuality = MatteQuality(rawValue: defaults.string(forKey: "matteQuality") ?? "") ?? .best
+        let chosen = MatteQuality(rawValue: defaults.string(forKey: "matteQuality") ?? "") ?? MatteQuality.available[0]
+        matteQuality = MatteQuality.available.contains(chosen) ? chosen : .best
         usesDistance = defaults.object(forKey: "usesDistance") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
@@ -100,7 +101,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         // Loading the model takes a moment; frames wait for it, so the real background never shows.
         let quality = matteQuality
         videoQueue.async {
-            self.matte = try! PersonMatte(quality)
+            self.matte = (try? PersonMatte(quality)) ?? (try! PersonMatte(.best))
             self.depth = try? SceneDepth()
         }
         loadBackground()

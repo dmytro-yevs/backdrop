@@ -52,7 +52,7 @@ Requires macOS 14 or later.
 - **Background** is Blur or Media: a picture, GIF or video. Click a thumbnail to use it; **+** adds a file; right-click removes one.
 - **Blur** sets how strong the blur is, or how much your picture or video is blurred.
 - **Edge softness** goes from sharp to soft.
-- **Cutout** is Best, which keeps headphones and other things you wear, or Fast, which has the lowest delay.
+- **Cutout** is Best, which keeps headphones and other things you wear, or Fast, which has the lowest delay. **My room** appears when there is a compiled model at `~/Library/Application Support/Backdrop/PersonMatte.mlmodelc`: the Fast model trained further on your own recording, so that it knows your chair is not you.
 - **Touch up** smooths skin and adjusts light, warmth, color and sharpness. Eyes, hair and clothes stay sharp.
 - **Layers** puts more pictures, GIFs or videos behind or in front of you. Select a layer to change its size and opacity, and drag it in the preview to move it.
 - **Frame rate** is 15, 24 or 30 fps.

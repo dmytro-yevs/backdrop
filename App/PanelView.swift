@@ -130,10 +130,10 @@ struct EffectControls: View {
                 slider("Edge softness", value: $pipeline.softness, in: 0...4)
                 row("Cutout") {
                     Picker("Cutout", selection: $pipeline.matteQuality) {
-                        ForEach(MatteQuality.allCases) { Text($0.title).tag($0) }
+                        ForEach(MatteQuality.available) { Text($0.title).tag($0) }
                     }
                     .pickerStyle(.segmented)
-                    .help("Best keeps headphones and other things you wear. Fast has the lowest delay.")
+                    .help("My room is trained on you and your room. Best keeps headphones and other things you wear. Fast has the lowest delay.")
                 }
                 row("Cut by distance") {
                     Toggle("Cut by distance", isOn: $pipeline.usesDistance)

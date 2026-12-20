@@ -3,10 +3,28 @@ import CoreVideo
 import QuartzCore
 
 enum MatteQuality: String, CaseIterable, Identifiable {
-    case best, fast
+    case personal, best, fast
     var id: Self { self }
-    var title: String { self == .best ? "Best" : "Fast" }
-    var model: String { self == .best ? "PersonMatte" : "PersonMatteFast" }
+
+    var title: String {
+        switch self {
+        case .personal: "My room"
+        case .best: "Best"
+        case .fast: "Fast"
+        }
+    }
+
+    var model: URL? {
+        switch self {
+        case .personal: Self.personalModel
+        case .best: Bundle.main.url(forResource: "PersonMatte", withExtension: "mlmodelc")
+        case .fast: Bundle.main.url(forResource: "PersonMatteFast", withExtension: "mlmodelc")
+        }
+    }
+
+    /// A model trained on this user in their room. It stays on this Mac and is not part of the app.
+    private static let personalModel = MediaFolder.base.appendingPathComponent("PersonMatte.mlmodelc")
+    static let available = FileManager.default.fileExists(atPath: personalModel.path) ? allCases : [.best, .fast]
 }
 
 /// Finds the person in each frame with a recurrent matting model. The model remembers earlier frames,
@@ -23,7 +41,7 @@ final class PersonMatte {
     private let masks = FrameScaler.pool(width: PersonMatte.width, height: PersonMatte.height, format: kCVPixelFormatType_OneComponent16Half)
 
     init(_ quality: MatteQuality) throws {
-        guard let url = Bundle.main.url(forResource: quality.model, withExtension: "mlmodelc") else { throw CocoaError(.fileNoSuchFile) }
+        guard let url = quality.model else { throw CocoaError(.fileNoSuchFile) }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
         model = try MLModel(contentsOf: url, configuration: configuration)
