@@ -14,6 +14,7 @@ This is a fork of [anetrebskii/backdrop](https://github.com/anetrebskii/backdrop
 ## What is different in this fork
 
 - **A steady mask.** [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) replaces Apple's person segmentation. It remembers earlier frames, so a chair next to you does not blink in and out of the picture when you move.
+- **Cut by distance.** A depth model sees that a coat on the wall is far behind you and keeps it out of your outline, even where it touches you.
 - **Lower delay.** The model needs about 12 ms per frame on the Neural Engine instead of 28, so every frame gets its own mask and the mask moves with you.
 - **Lens-like blur.** The background is spread over a disc, so bright spots become soft discs.
 - **GIF and video backgrounds, and layers** behind or in front of you.
@@ -25,7 +26,7 @@ Time from camera frame to Backdrop Camera on an Apple M4 with 1080p video at 30 
 | Version | Frame rate | Median delay |
 | --- | --- | --- |
 | Original 0.1.11, Balanced, while another copy was running | 27 fps | 45 ms |
-| This fork | 30 fps | 8 ms |
+| This fork | 30 fps | 25 ms |
 
 The camera and the video app add their own delay to this.
 
@@ -51,7 +52,7 @@ Requires macOS 14 or later.
 - **Touch up** smooths skin and adjusts light, warmth, color and sharpness. Eyes, hair and clothes stay sharp.
 - **Layers** puts more pictures, GIFs or videos behind or in front of you. Select a layer to change its size and opacity, and drag it in the preview to move it.
 - **Frame rate** is 15, 24 or 30 fps.
-- **Settings** has the camera, frame rate, edge softness, blur strength and Open at login.
+- **Settings** has all of these controls, the camera and Open at login.
 
 Behaviour and wording are specified in [docs/ux.md](docs/ux.md).
 
@@ -94,6 +95,7 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 ## How it works
 
 - `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 640x352, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
+- `App/SceneDepth.swift` estimates distances with a second model at 280x168 and removes from the mask what is well behind the person.
 - `App/Media.swift` plays pictures, GIFs and videos; `App/Layers.swift` keeps the layers.
 - `App/PersonMatte.mlpackage` is the ResNet50 variant of Robust Video Matting without its full-resolution refiner.
 - `App/VirtualCameraSink.swift` pushes finished frames into the camera extension's sink stream through CoreMediaIO.
@@ -102,4 +104,4 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 
 ## License
 
-The code is MIT. The matting model, `App/PersonMatte.mlpackage`, comes from Robust Video Matting and is under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with it.
+The code is MIT. The depth model, `App/SceneDepth.mlpackage`, is Depth Anything V2 Small, under Apache-2.0. The matting model, `App/PersonMatte.mlpackage`, comes from Robust Video Matting and is under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with it.

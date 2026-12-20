@@ -22,6 +22,7 @@ private struct RenderSettings {
     var background: Media?
     var layers: [(layer: Layer, media: Media)] = []
     var touchUp = TouchUp()
+    var usesDistance = true
     var size = Pipeline.size720
 }
 
@@ -38,6 +39,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var blurStrength: Double { didSet { defaults.set(blurStrength, forKey: "blurStrength"); pushSettings() } }
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
     @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock() } }
+    @Published var usesDistance: Bool { didSet { defaults.set(usesDistance, forKey: "usesDistance"); pushSettings() } }
     @Published var touchUp: TouchUp { didSet { touchUp.save(in: defaults); pushSettings() } }
     @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); pushSettings() } }
     @Published var preview: CGImage?
@@ -57,6 +59,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let compositor = try! Compositor(device: MTLCreateSystemDefaultDevice()!)
     private let ciContext = CIContext(mtlDevice: MTLCreateSystemDefaultDevice()!, options: [.cacheIntermediates: false])
     private var matte: PersonMatte?
+    private var depth: SceneDepth?
     let layerStack = LayerStack()
     private let sink = VirtualCameraSink()
     private let lock = NSLock()
@@ -82,6 +85,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
         touchUp = TouchUp.saved(in: defaults)
+        usesDistance = defaults.object(forKey: "usesDistance") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
         frameInterval = 1 / Double(rate)
@@ -92,7 +96,10 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         output.setSampleBufferDelegate(self, queue: videoQueue)
         layerStack.onChange = { [weak self] _ in self?.pushSettings() }
         // Loading the model takes a moment; frames wait for it, so the real background never shows.
-        videoQueue.async { self.matte = try! PersonMatte() }
+        videoQueue.async {
+            self.matte = try! PersonMatte()
+            self.depth = try? SceneDepth()
+        }
         loadBackground()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
@@ -248,7 +255,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func pushSettings() {
-        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, touchUp: touchUp, size: outputSize)
+        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, touchUp: touchUp, usesDistance: usesDistance, size: outputSize)
         lock.lock()
         settings = next
         lock.unlock()
@@ -300,6 +307,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         if current.effectOn {
             // Without a mask the frame is dropped: showing it would uncover the background.
             guard let mask = matte?.mask(for: pixelBuffer) else { return }
+            if current.usesDistance { depth?.removeFar(from: mask, frame: pixelBuffer) }
             let scale = Float(current.size.width / 1920)
             let background: Compositor.Background
             if current.style == .image, let picture = current.background?.current {

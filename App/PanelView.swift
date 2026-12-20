@@ -37,32 +37,7 @@ struct PanelView: View {
                     .fixedSize()
                 }
             }
-            HStack {
-                Text("Background")
-                    .foregroundStyle(pipeline.effectOn ? .primary : .secondary)
-                Spacer()
-                Picker("Background", selection: $pipeline.style) {
-                    ForEach(BackgroundStyle.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-                .labelsHidden()
-                .fixedSize()
-            }
-            .disabled(!pipeline.effectOn)
-            if pipeline.style == .image {
-                BackgroundGrid(pipeline: pipeline, library: library)
-                    .disabled(!pipeline.effectOn)
-                    .opacity(pipeline.effectOn ? 1 : 0.5)
-            }
-            EffectControls(pipeline: pipeline)
-            Divider()
-            TouchUpControls(touchUp: $pipeline.touchUp)
-                .disabled(!pipeline.effectOn)
-                .opacity(pipeline.effectOn ? 1 : 0.5)
-            Divider()
-            LayerList(stack: pipeline.layerStack)
-                .disabled(!pipeline.effectOn)
-                .opacity(pipeline.effectOn ? 1 : 0.5)
+            PictureControls(pipeline: pipeline, library: library)
             Divider()
             CameraStatusRow(pipeline: pipeline, installer: installer)
             Divider()
@@ -104,6 +79,43 @@ extension PanelView {
     }
 }
 
+/// Everything that changes the picture. The panel and the Settings window both show it.
+struct PictureControls: View {
+    @ObservedObject var pipeline: Pipeline
+    @ObservedObject var library: BackgroundLibrary
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Text("Background")
+                    .foregroundStyle(pipeline.effectOn ? .primary : .secondary)
+                Spacer()
+                Picker("Background", selection: $pipeline.style) {
+                    ForEach(BackgroundStyle.allCases) { Text($0.title).tag($0) }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .fixedSize()
+            }
+            .disabled(!pipeline.effectOn)
+            if pipeline.style == .image {
+                BackgroundGrid(pipeline: pipeline, library: library)
+                    .disabled(!pipeline.effectOn)
+                    .opacity(pipeline.effectOn ? 1 : 0.5)
+            }
+            EffectControls(pipeline: pipeline)
+            Divider()
+            TouchUpControls(touchUp: $pipeline.touchUp)
+                .disabled(!pipeline.effectOn)
+                .opacity(pipeline.effectOn ? 1 : 0.5)
+            Divider()
+            LayerList(stack: pipeline.layerStack)
+                .disabled(!pipeline.effectOn)
+                .opacity(pipeline.effectOn ? 1 : 0.5)
+        }
+    }
+}
+
 struct EffectControls: View {
     @ObservedObject var pipeline: Pipeline
 
@@ -116,6 +128,11 @@ struct EffectControls: View {
                     slider("Blur", value: $pipeline.imageBlur, in: 0...1)
                 }
                 slider("Edge softness", value: $pipeline.softness, in: 0...4)
+                row("Cut by distance") {
+                    Toggle("Cut by distance", isOn: $pipeline.usesDistance)
+                        .toggleStyle(.switch)
+                        .help("Keeps things well behind you out of your outline. Turn off for the lowest delay.")
+                }
             }
             .disabled(!pipeline.effectOn)
             .foregroundStyle(pipeline.effectOn ? .primary : .secondary)

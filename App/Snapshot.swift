@@ -58,7 +58,7 @@ enum Snapshot {
 
             for tab in [SettingsTab.general, .effect, .camera] {
                 for (suffix, appearance) in [("light", NSAppearance.Name.aqua), ("dark", .darkAqua)] {
-                    await render(SettingsView(pipeline: pipeline, installer: model.installer, tab: tab), to: dir.appendingPathComponent("settings-\(tab)-\(suffix).png"), appearance: appearance)
+                    await render(SettingsView(pipeline: pipeline, library: model.library, installer: model.installer, tab: tab), to: dir.appendingPathComponent("settings-\(tab)-\(suffix).png"), appearance: appearance)
                 }
             }
 

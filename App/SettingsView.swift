@@ -7,6 +7,7 @@ enum SettingsTab: Hashable {
 
 struct SettingsView: View {
     @ObservedObject var pipeline: Pipeline
+    let library: BackgroundLibrary
     @ObservedObject var installer: ExtensionInstaller
     @State var tab: SettingsTab = .general
 
@@ -15,7 +16,7 @@ struct SettingsView: View {
             GeneralSettings(pipeline: pipeline)
                 .tabItem { Label("General", systemImage: "gearshape") }
                 .tag(SettingsTab.general)
-            EffectSettings(pipeline: pipeline)
+            EffectSettings(pipeline: pipeline, library: library)
                 .tabItem { Label("Effect", systemImage: "person.and.background.dotted") }
                 .tag(SettingsTab.effect)
             CameraSettings(pipeline: pipeline, installer: installer)
@@ -72,41 +73,19 @@ struct GeneralSettings: View {
 
 struct EffectSettings: View {
     @ObservedObject var pipeline: Pipeline
+    let library: BackgroundLibrary
 
     var body: some View {
         Form {
             Section {
-                Picker("Frame rate", selection: $pipeline.frameRate) {
-                    Text("15 fps").tag(15)
-                    Text("24 fps").tag(24)
-                    Text("30 fps").tag(30)
-                }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text("A lower frame rate uses less power. Motion looks less smooth.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
+                Toggle("Replace background", isOn: $pipeline.effectOn)
             }
             Section {
-                Slider(value: $pipeline.softness, in: 0...4) {
-                    Text("Edge softness")
-                } minimumValueLabel: {
-                    Text("Sharp")
-                } maximumValueLabel: {
-                    Text("Soft")
-                }
-                Slider(value: $pipeline.blurStrength, in: 0...1) {
-                    Text("Blur strength")
-                } minimumValueLabel: {
-                    Text("Light")
-                } maximumValueLabel: {
-                    Text("Strong")
-                }
+                PictureControls(pipeline: pipeline, library: library)
             }
         }
         .formStyle(.grouped)
-        .scrollDisabled(true)
-        .fixedSize(horizontal: false, vertical: true)
+        .frame(height: 600)
     }
 }
 

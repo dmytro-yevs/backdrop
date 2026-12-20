@@ -35,7 +35,7 @@ struct BackdropApp: App {
         .menuBarExtraStyle(.window)
 
         Settings {
-            SettingsView(pipeline: AppModel.shared.pipeline, installer: AppModel.shared.installer)
+            SettingsView(pipeline: AppModel.shared.pipeline, library: AppModel.shared.library, installer: AppModel.shared.installer)
         }
     }
 }
