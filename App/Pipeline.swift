@@ -95,7 +95,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         // Loading the model takes a moment; frames wait for it, so the real background never shows.
         videoQueue.async {
             self.matte = try! PersonMatte()
-            self.finder = try? PersonFinder()
+        }
+        // The first start on a Mac prepares this model for its Neural Engine, which takes a while.
+        DispatchQueue.global(qos: .userInitiated).async {
+            let finder = try? PersonFinder()
+            self.videoQueue.async { self.finder = finder }
         }
         loadBackground()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
