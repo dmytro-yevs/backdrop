@@ -39,7 +39,7 @@ This fork has no signed releases, so it uses the camera extension of the origina
 
 1. Download the original **Backdrop.app** from [its releases](https://github.com/anetrebskii/backdrop/releases/latest) and move it to the **Applications** folder.
 2. Open it, click its icon in the menu bar, then **Install**, and allow it in **System Settings > General > Login Items & Extensions > Camera Extensions**.
-3. Quit it, but keep it in Applications: macOS removes the camera together with the app. To see only one app, hide it: `chflags hidden /Applications/Backdrop.app`.
+3. Quit it, but keep it in Applications: macOS removes the camera together with the app. To see only one app, hide it in Terminal: `chflags hidden /Applications/Backdrop.app`. macOS allows this only if Terminal may manage apps (System Settings > Privacy & Security > App Management).
 4. [Build **Backdrop Studio.app**](#without-an-apple-developer-team), move it to Applications, open it and allow camera access.
 5. In your video app, choose **Backdrop Camera**. Backdrop Studio must be running for it to show a picture. Turn off the video app's own background effect, or the picture is processed twice.
 
