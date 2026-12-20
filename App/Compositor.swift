@@ -2,20 +2,24 @@ import CoreVideo
 import Metal
 import MetalPerformanceShaders
 
-/// Puts the person over a blurred or replaced background in one GPU pass chain.
+/// Puts the person and the layers over a blurred or replaced background in one GPU command buffer.
 final class Compositor {
     enum Background {
         /// Lens-style blur of the frame itself; `radius` is in output pixels.
         case blur(radius: Float)
-        case image(CVPixelBuffer)
+        case media(CVPixelBuffer, radius: Float)
     }
 
     private struct Parameters {
-        var scale: SIMD2<Float>
-        var offset: SIMD2<Float>
-        var softness: SIMD2<Float>
-        var lensRadius: SIMD2<Float>
-        var usesImage: UInt32
+        /// The part of the source that fills the output.
+        var scale = SIMD2<Float>(1, 1)
+        var offset = SIMD2<Float>(0, 0)
+        var softness = SIMD2<Float>(0, 0)
+        var lensRadius = SIMD2<Float>(0, 0)
+        /// Left, top, width and height in the output, as shares of it.
+        var area = SIMD4<Float>(0, 0, 1, 1)
+        var opacity: Float = 1
+        var hidesPerson: UInt32 = 0
     }
 
     private static let shrink = 4
@@ -23,7 +27,10 @@ final class Compositor {
     private let commands: MTLCommandQueue
     private let gather: MTLComputePipelineState
     private let lens: MTLComputePipelineState
-    private let composite: MTLComputePipelineState
+    private let drawBackdrop: MTLRenderPipelineState
+    private let drawMedia: MTLRenderPipelineState
+    private let drawPerson: MTLRenderPipelineState
+    private let noMask: MTLTexture
     private var cache: CVMetalTextureCache?
     private var small: [MTLTexture] = []
     private var smooth: (sigma: Float, filter: MPSImageGaussianBlur)?
@@ -38,53 +45,116 @@ final class Compositor {
         }
         gather = try pipeline("gather")
         lens = try pipeline("lens")
-        composite = try pipeline("composite")
+        func drawing(_ name: String) throws -> MTLRenderPipelineState {
+            let descriptor = MTLRenderPipelineDescriptor()
+            descriptor.vertexFunction = library.makeFunction(name: "corner")
+            descriptor.fragmentFunction = library.makeFunction(name: name)
+            let target = descriptor.colorAttachments[0]!
+            target.pixelFormat = .bgra8Unorm_srgb
+            target.isBlendingEnabled = true
+            target.sourceRGBBlendFactor = .sourceAlpha
+            target.destinationRGBBlendFactor = .oneMinusSourceAlpha
+            target.sourceAlphaBlendFactor = .one
+            target.destinationAlphaBlendFactor = .one
+            return try device.makeRenderPipelineState(descriptor: descriptor)
+        }
+        drawBackdrop = try drawing("backdrop")
+        drawMedia = try drawing("media")
+        drawPerson = try drawing("person")
+        noMask = device.makeTexture(descriptor: .texture2DDescriptor(pixelFormat: .r8Unorm, width: 1, height: 1, mipmapped: false))!
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
     }
 
-    /// Returns once `output` is finished. `softness` is in output pixels.
-    func render(frame: CVPixelBuffer, mask: CVPixelBuffer, background: Background, softness: Float, to output: CVPixelBuffer) -> Bool {
-        let width = CVPixelBufferGetWidth(output), height = CVPixelBufferGetHeight(output)
-        guard let source = texture(frame, .bgra8Unorm_srgb), let coverage = texture(mask, .r8Unorm),
-              let target = texture(output, .bgra8Unorm, usage: .shaderWrite),
+    /// Returns once `output` is finished. `softness` is in output pixels. Layers are drawn in order.
+    func render(frame: CVPixelBuffer, mask: CVPixelBuffer, background: Background, layers: [(layer: Layer, picture: CVPixelBuffer)], softness: Float, to output: CVPixelBuffer) -> Bool {
+        let size = SIMD2(Float(CVPixelBufferGetWidth(output)), Float(CVPixelBufferGetHeight(output)))
+        guard let source = texture(frame, .bgra8Unorm_srgb), let coverage = texture(mask, .r16Float),
+              let target = texture(output, .bgra8Unorm_srgb, usage: .renderTarget),
               let buffer = commands.makeCommandBuffer() else { return false }
-
-        // Aspect fill: the output shows the centered part of the frame, in the frame's 0...1 coordinates.
-        let frameAspect = Float(source.metal.width) / Float(source.metal.height), aspect = Float(width) / Float(height)
-        let scale = SIMD2<Float>(min(1, aspect / frameAspect), min(1, frameAspect / aspect))
-        let pixel = scale / SIMD2(Float(width), Float(height))
-        var parameters = Parameters(scale: scale, offset: (1 - scale) / 2, softness: pixel * softness, lensRadius: .zero, usesImage: 0)
-
-        var backdrop: MTLTexture
         var held: [CVMetalTexture] = [source.owner, coverage.owner, target.owner]
+        var person = Self.fill(source.metal, size)
+        person.softness = person.scale / size * softness
+
+        var backdrop: MTLTexture?, picture: MTLTexture?, pictureParameters = Parameters()
         switch background {
-        case .image(let image):
-            guard let picture = texture(image, .bgra8Unorm_srgb) else { return false }
-            held.append(picture.owner)
-            parameters.usesImage = 1
-            backdrop = picture.metal
         case .blur(let radius):
-            prepareSmallTextures(width: width / Self.shrink, height: height / Self.shrink)
-            let smallRadius = radius / Float(Self.shrink)
-            parameters.lensRadius = smallRadius / SIMD2(Float(small[0].width), Float(small[0].height))
-            run(gather, in: buffer, [source.metal, coverage.metal, small[0]], &parameters)
-            // Fills the gaps between lens samples, which grow with the radius.
-            let sigma = max(0.6, smallRadius * 0.12)
-            if smooth?.sigma != sigma {
-                let filter = MPSImageGaussianBlur(device: device, sigma: sigma)
-                filter.edgeMode = .clamp
-                smooth = (sigma, filter)
+            backdrop = blur(source.metal, hiding: coverage.metal, person, radius: radius, size, in: buffer)
+        case .media(let image, let radius):
+            guard let image = texture(image, .bgra8Unorm_srgb) else { return false }
+            held.append(image.owner)
+            pictureParameters = Self.fill(image.metal, size)
+            if radius > 0 {
+                backdrop = blur(image.metal, hiding: nil, pictureParameters, radius: radius, size, in: buffer)
+            } else {
+                picture = image.metal
             }
-            smooth?.filter.encode(commandBuffer: buffer, sourceTexture: small[0], destinationTexture: small[1])
-            run(lens, in: buffer, [small[1], small[2]], &parameters)
-            smooth?.filter.encode(commandBuffer: buffer, sourceTexture: small[2], destinationTexture: small[0])
-            backdrop = small[0]
         }
-        run(composite, in: buffer, [source.metal, coverage.metal, backdrop, target.metal], &parameters)
+
+        let pass = MTLRenderPassDescriptor()
+        pass.colorAttachments[0].texture = target.metal
+        pass.colorAttachments[0].loadAction = .clear
+        pass.colorAttachments[0].clearColor = MTLClearColor(red: 0, green: 0, blue: 0, alpha: 1)
+        pass.colorAttachments[0].storeAction = .store
+        guard let encoder = buffer.makeRenderCommandEncoder(descriptor: pass) else { return false }
+        func draw(_ pipeline: MTLRenderPipelineState, _ textures: [MTLTexture], _ parameters: Parameters) {
+            var parameters = parameters
+            encoder.setRenderPipelineState(pipeline)
+            encoder.setFragmentTextures(textures, range: 0..<textures.count)
+            encoder.setVertexBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
+            encoder.setFragmentBytes(&parameters, length: MemoryLayout<Parameters>.stride, index: 0)
+            encoder.drawPrimitives(type: .triangleStrip, vertexStart: 0, vertexCount: 4)
+        }
+        func drawLayers(inFront: Bool) {
+            for (layer, image) in layers where layer.inFront == inFront {
+                guard let image = texture(image, .bgra8Unorm_srgb) else { continue }
+                held.append(image.owner)
+                var parameters = Parameters()
+                let width = Float(layer.size)
+                let height = width * size.x / size.y * Float(image.metal.height) / Float(image.metal.width)
+                parameters.area = SIMD4(Float(layer.x) - width / 2, Float(layer.y) - height / 2, width, height)
+                parameters.opacity = Float(layer.opacity)
+                draw(drawMedia, [image.metal], parameters)
+            }
+        }
+        if let backdrop { draw(drawBackdrop, [backdrop], Parameters()) }
+        if let picture { draw(drawMedia, [picture], pictureParameters) }
+        drawLayers(inFront: false)
+        draw(drawPerson, [source.metal, coverage.metal], person)
+        drawLayers(inFront: true)
+        encoder.endEncoding()
         buffer.commit()
         buffer.waitUntilCompleted()
         withExtendedLifetime(held) {}
         return buffer.status == .completed
+    }
+
+    /// Aspect fill: the output shows the centered part of the source, in the source's 0...1 coordinates.
+    private static func fill(_ source: MTLTexture, _ size: SIMD2<Float>) -> Parameters {
+        let sourceAspect = Float(source.width) / Float(source.height), aspect = size.x / size.y
+        var parameters = Parameters()
+        parameters.scale = SIMD2(min(1, aspect / sourceAspect), min(1, sourceAspect / aspect))
+        parameters.offset = (1 - parameters.scale) / 2
+        return parameters
+    }
+
+    private func blur(_ source: MTLTexture, hiding mask: MTLTexture?, _ parameters: Parameters, radius: Float, _ size: SIMD2<Float>, in buffer: MTLCommandBuffer) -> MTLTexture {
+        prepareSmallTextures(width: Int(size.x) / Self.shrink, height: Int(size.y) / Self.shrink)
+        var parameters = parameters
+        let smallRadius = radius / Float(Self.shrink)
+        parameters.lensRadius = smallRadius / SIMD2(Float(small[0].width), Float(small[0].height))
+        parameters.hidesPerson = mask == nil ? 0 : 1
+        run(gather, in: buffer, [source, mask ?? noMask, small[0]], &parameters)
+        // Fills the gaps between lens samples, which grow with the radius.
+        let sigma = max(0.6, smallRadius * 0.12)
+        if smooth?.sigma != sigma {
+            let filter = MPSImageGaussianBlur(device: device, sigma: sigma)
+            filter.edgeMode = .clamp
+            smooth = (sigma, filter)
+        }
+        smooth?.filter.encode(commandBuffer: buffer, sourceTexture: small[0], destinationTexture: small[1])
+        run(lens, in: buffer, [small[1], small[2]], &parameters)
+        smooth?.filter.encode(commandBuffer: buffer, sourceTexture: small[2], destinationTexture: small[0])
+        return small[0]
     }
 
     private func run(_ pipeline: MTLComputePipelineState, in buffer: MTLCommandBuffer, _ textures: [MTLTexture], _ parameters: inout Parameters) {
@@ -125,7 +195,9 @@ final class Compositor {
         float2 offset;
         float2 softness;
         float2 lensRadius;
-        uint usesImage;
+        float4 area;
+        float opacity;
+        uint hidesPerson;
     };
 
     // Shrinks the frame. Pixels that may belong to the person get no weight, so their color does not
@@ -138,7 +210,7 @@ final class Compositor {
         for (int i = 0; i < 4; i++) {
             float2 corner = float2(i & 1, i >> 1) * 0.5 + 0.25;
             float2 at = (float2(id) + corner) / size * p.scale + p.offset;
-            half weight = 1 - saturate(mask.sample(linear, at).r * 2);
+            half weight = p.hidesPerson ? 1 - saturate(mask.sample(linear, at).r * 2) : 1;
             sum += half4(frame.sample(linear, at).rgb * weight, weight);
         }
         out.write(sum / 4, id);
@@ -157,15 +229,31 @@ final class Compositor {
         out.write(sum / count, id);
     }
 
-    static float3 encoded(float3 c) {
-        return select(1.055 * pow(c, 1 / 2.4) - 0.055, c * 12.92, c <= 0.0031308);
+    struct Corner {
+        float4 position [[position]];
+        float2 at;
+    };
+
+    vertex Corner corner(uint id [[vertex_id]], constant Parameters &p [[buffer(0)]]) {
+        float2 at = float2(id & 1, id >> 1);
+        float2 place = p.area.xy + at * p.area.zw;
+        return { float4(place.x * 2 - 1, 1 - place.y * 2, 0, 1), at };
     }
 
-    kernel void composite(texture2d<half> frame [[texture(0)]], texture2d<half> mask [[texture(1)]],
-                          texture2d<half> backdrop [[texture(2)]], texture2d<float, access::write> out [[texture(3)]],
-                          constant Parameters &p [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
-        float2 inOutput = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
-        float2 at = inOutput * p.scale + p.offset;
+    fragment float4 backdrop(Corner in [[stage_in]], texture2d<float> blurred [[texture(0)]]) {
+        float4 color = blurred.sample(linear, in.at);
+        return float4(color.rgb / max(color.a, 1e-3), 1);
+    }
+
+    fragment float4 media(Corner in [[stage_in]], texture2d<float> picture [[texture(0)]], constant Parameters &p [[buffer(0)]]) {
+        constexpr sampler smooth(coord::normalized, address::clamp_to_edge, filter::linear);
+        float4 color = picture.sample(smooth, in.at * p.scale + p.offset);
+        return float4(color.rgb / max(color.a, 1e-3), color.a * p.opacity);
+    }
+
+    fragment float4 person(Corner in [[stage_in]], texture2d<float> frame [[texture(0)]], texture2d<float> mask [[texture(1)]],
+                           constant Parameters &p [[buffer(0)]]) {
+        float2 at = in.at * p.scale + p.offset;
         float coverage = mask.sample(linear, at).r, total = 1;
         float2 reach = p.softness * 2;
         float4 around = float4(mask.sample(linear, at + float2(reach.x, 0)).r, mask.sample(linear, at - float2(reach.x, 0)).r,
@@ -179,11 +267,7 @@ final class Compositor {
                 total += weight;
             }
         }
-        float person = saturate((coverage / total - 0.15) / 0.7);
-        half4 behind = backdrop.sample(linear, inOutput);
-        float3 background = p.usesImage ? float3(behind.rgb) : float3(behind.rgb) / max(float(behind.a), 1e-3);
-        float3 color = mix(background, float3(frame.sample(linear, at).rgb), person);
-        out.write(float4(encoded(saturate(color)), 1), id);
+        return float4(frame.sample(linear, at).rgb, saturate((coverage / total - 0.15) / 0.7));
     }
     """
 }

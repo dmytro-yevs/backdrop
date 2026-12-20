@@ -76,16 +76,6 @@ struct EffectSettings: View {
     var body: some View {
         Form {
             Section {
-                Picker("Quality", selection: $pipeline.quality) {
-                    ForEach(SegmentationQuality.allCases) { Text($0.title).tag($0) }
-                }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text("Accurate gives the cleanest hair and edges, but uses the most power and can lower the frame rate.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
                 Picker("Frame rate", selection: $pipeline.frameRate) {
                     Text("15 fps").tag(15)
                     Text("24 fps").tag(24)
@@ -94,25 +84,6 @@ struct EffectSettings: View {
                 .pickerStyle(.segmented)
             } footer: {
                 Text("A lower frame rate uses less power. Motion looks less smooth.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Picker("Update edges", selection: $pipeline.maskInterval) {
-                    Text("Every frame").tag(1)
-                    Text("Every 2nd").tag(2)
-                    Text("Every 3rd").tag(3)
-                }
-                .pickerStyle(.segmented)
-            } footer: {
-                Text("Updating less often uses less power. Edges can lag behind when you move quickly.")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-            }
-            Section {
-                Toggle("Low delay", isOn: $pipeline.lowDelay)
-            } footer: {
-                Text("Sends each frame without waiting for its own edges. Edges can trail behind when you move quickly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

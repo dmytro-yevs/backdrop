@@ -1,6 +1,26 @@
 import AppKit
-import ImageIO
-import UniformTypeIdentifiers
+
+/// A folder where Backdrop keeps its own copies of chosen files.
+struct MediaFolder {
+    let url: URL
+
+    init(_ name: String) {
+        let base = ProcessInfo.processInfo.environment["BACKDROP_LIBRARY"].map { URL(fileURLWithPath: $0) }
+            ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Backdrop")
+        url = base.appendingPathComponent(name)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+    }
+
+    func add(_ source: URL) -> URL? {
+        var target = url.appendingPathComponent(source.lastPathComponent)
+        var counter = 2
+        while FileManager.default.fileExists(atPath: target.path) {
+            target = url.appendingPathComponent("\(source.deletingPathExtension().lastPathComponent) \(counter).\(source.pathExtension)")
+            counter += 1
+        }
+        return (try? FileManager.default.copyItem(at: source, to: target)) != nil ? target : nil
+    }
+}
 
 struct BackgroundItem: Identifiable, Equatable {
     let url: URL
@@ -11,35 +31,23 @@ struct BackgroundItem: Identifiable, Equatable {
 final class BackgroundLibrary: ObservableObject {
     @Published private(set) var items: [BackgroundItem] = []
 
-    let folder: URL
+    private let folder = MediaFolder("Backgrounds")
 
-    init() {
-        if let override = ProcessInfo.processInfo.environment["BACKDROP_LIBRARY"] {
-            folder = URL(fileURLWithPath: override)
-        } else {
-            folder = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Backdrop/Backgrounds")
-        }
-        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
-        reload()
-    }
+    init() { reload() }
 
     func reload() {
-        let urls = (try? FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? []
-        let images = urls
-            .filter { UTType(filenameExtension: $0.pathExtension)?.conforms(to: .image) == true }
-            .sorted { creationDate($0) < creationDate($1) }
-        items = images.map { BackgroundItem(url: $0, thumbnail: Self.thumbnail(for: $0)) }
+        let urls = (try? FileManager.default.contentsOfDirectory(at: folder.url, includingPropertiesForKeys: [.creationDateKey], options: .skipsHiddenFiles)) ?? []
+        let files = urls.filter(MediaFile.isSupported).sorted { creationDate($0) < creationDate($1) }
+        Task { @MainActor in
+            var loaded: [BackgroundItem] = []
+            for file in files { loaded.append(BackgroundItem(url: file, thumbnail: await MediaFile.thumbnail(for: file))) }
+            items = loaded
+        }
     }
 
     func add(_ source: URL) -> URL? {
-        var target = folder.appendingPathComponent(source.lastPathComponent)
-        var counter = 2
-        while FileManager.default.fileExists(atPath: target.path) {
-            target = folder.appendingPathComponent("\(source.deletingPathExtension().lastPathComponent) \(counter).\(source.pathExtension)")
-            counter += 1
-        }
-        guard (try? FileManager.default.copyItem(at: source, to: target)) != nil else { return nil }
-        reload()
+        let target = folder.add(source)
+        if target != nil { reload() }
         return target
     }
 
@@ -51,15 +59,5 @@ final class BackgroundLibrary: ObservableObject {
 
     private func creationDate(_ url: URL) -> Date {
         (try? url.resourceValues(forKeys: [.creationDateKey]).creationDate) ?? .distantPast
-    }
-
-    private static func thumbnail(for url: URL) -> CGImage? {
-        guard let source = CGImageSourceCreateWithURL(url as CFURL, nil) else { return nil }
-        let options: [CFString: Any] = [
-            kCGImageSourceCreateThumbnailFromImageAlways: true,
-            kCGImageSourceCreateThumbnailWithTransform: true,
-            kCGImageSourceThumbnailMaxPixelSize: 240,
-        ]
-        return CGImageSourceCreateThumbnailAtIndex(source, 0, options as CFDictionary)
     }
 }

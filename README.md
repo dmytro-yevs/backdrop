@@ -2,28 +2,29 @@
 
 Background replacement for any camera on macOS, including cameras macOS gives no Background effect for, such as an older iPhone used as a Continuity Camera.
 
-Backdrop lives in the menu bar. It cuts you out of the camera picture with Apple's Vision person segmentation, puts a blur or an image of your choice behind you, and publishes the result as a camera called **Backdrop Camera** that Chrome, Meet, Zoom, FaceTime and other video apps can select.
+Backdrop lives in the menu bar. It cuts you out of the camera picture with a video matting model, puts a blur, a picture, a GIF or a video behind you, and publishes the result as a camera called **Backdrop Camera** that Chrome, Meet, Zoom, FaceTime and other video apps can select.
 
 This is a fork of [anetrebskii/backdrop](https://github.com/anetrebskii/backdrop) with a lower delay, cleaner edges, a lens-like blur and more controls in the menu bar panel.
 
 <p>
   <img src="docs/screenshots/panel-blur.png" width="320" alt="Panel with a blurred background, light appearance">
-  <img src="docs/screenshots/panel-image.png" width="320" alt="Panel with an image background, dark appearance">
+  <img src="docs/screenshots/panel-media.png" width="320" alt="Panel with a video background and a layer, dark appearance">
 </p>
 
 ## What is different in this fork
 
-- **Lower delay.** Each frame is sent with the newest finished person mask instead of waiting for its own. Turn **Low delay** off if edges trail behind quick movements.
-- **Cleaner edges.** Mask values are read as they are, without the color curve that made edges too hard or left a halo. Fast no longer shows a staircase around you.
+- **A steady mask.** [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) replaces Apple's person segmentation. It remembers earlier frames, so a chair next to you does not blink in and out of the picture when you move.
+- **Lower delay.** The model needs about 4 ms per frame on the Neural Engine instead of 28, so every frame gets its own mask and the mask moves with you.
 - **Lens-like blur.** The background is spread over a disc, so bright spots become soft discs.
-- **Controls in the panel.** Blur, edge softness, quality, low delay and frame rate no longer need the Settings window.
+- **GIF and video backgrounds, and layers** behind or in front of you.
+- **Controls in the panel.** Blur, edge softness, frame rate and layers do not need the Settings window.
 
-Time from camera frame to Backdrop Camera on an Apple M4, with a 1080p test video at 30 fps and Balanced quality, while another copy of the app was also segmenting video:
+Time from camera frame to Backdrop Camera on an Apple M4 with 1080p video at 30 fps:
 
 | Version | Frame rate | Median delay |
 | --- | --- | --- |
-| Original 0.1.11 | 26 fps | 51 ms |
-| This fork | 30 fps | 4 ms |
+| Original 0.1.11, Balanced, while another copy was running | 27 fps | 45 ms |
+| This fork | 30 fps | 8 ms |
 
 The camera and the video app add their own delay to this.
 
@@ -43,13 +44,12 @@ Requires macOS 14 or later.
 
 - **Replace background** switches the effect on or off.
 - **Camera** picks the camera Backdrop reads from.
-- **Background** is Blur or Image. Click a thumbnail to use it; **+** adds your own image; right-click removes one.
-- **Blur** sets how strong the blur is, or how much your image is blurred.
+- **Background** is Blur or Media: a picture, GIF or video. Click a thumbnail to use it; **+** adds a file; right-click removes one.
+- **Blur** sets how strong the blur is, or how much your picture or video is blurred.
 - **Edge softness** goes from sharp to soft.
-- **Quality** is Fast, Balanced or Accurate. Balanced suits most calls.
-- **Low delay** sends frames without waiting for their own edges.
+- **Layers** puts more pictures, GIFs or videos behind or in front of you. Select a layer to change its size and opacity, and drag it in the preview to move it.
 - **Frame rate** is 15, 24 or 30 fps.
-- **Settings** has the same controls, how often edges update, and Open at login.
+- **Settings** has the camera, frame rate, edge softness, blur strength and Open at login.
 
 Behaviour and wording are specified in [docs/ux.md](docs/ux.md).
 
@@ -91,11 +91,13 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 
 ## How it works
 
-- `App/Pipeline.swift` reads the camera, runs `VNGeneratePersonSegmentationRequest`, and hands the mask on. `App/Compositor.swift` blurs the background like a lens does and puts the person over it with Metal. With Low delay on (default), each frame uses the newest finished mask, usually the previous frame's, instead of waiting for its own. With it off, two frames are segmented at once so the frame rate holds; frames beyond that are dropped, not queued.
+- `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 512x288, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
+- `App/Media.swift` plays pictures, GIFs and videos; `App/Layers.swift` keeps the layers.
+- `App/PersonMatte.mlpackage` is the MobileNetV3 variant of Robust Video Matting without its full-resolution refiner.
 - `App/VirtualCameraSink.swift` pushes finished frames into the camera extension's sink stream through CoreMediaIO.
-- Backdrop Camera offers 1080p and 720p. Backdrop works at the resolution the video app picks, and at 720p while only the panel preview is open. The person mask is recomputed on every frame, every second or every third frame (Settings > Effect > Update edges, default every frame) and reused in between.
+- Backdrop Camera offers 1080p and 720p. Backdrop works at the resolution the video app picks, and at 720p while only the panel preview is open.
 - `CameraExtension/` is a CoreMediaIO camera extension that forwards those frames to video apps, and shows a dark frame while Backdrop is not running.
 
 ## License
 
-MIT
+The code is MIT. The matting model, `App/PersonMatte.mlpackage`, comes from Robust Video Matting and is under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with it.

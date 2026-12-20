@@ -56,6 +56,10 @@ struct PanelView: View {
             }
             EffectControls(pipeline: pipeline)
             Divider()
+            LayerList(stack: pipeline.layerStack)
+                .disabled(!pipeline.effectOn)
+                .opacity(pipeline.effectOn ? 1 : 0.5)
+            Divider()
             CameraStatusRow(pipeline: pipeline, installer: installer)
             Divider()
             HStack(spacing: 4) {
@@ -108,17 +112,6 @@ struct EffectControls: View {
                     slider("Blur", value: $pipeline.imageBlur, in: 0...1)
                 }
                 slider("Edge softness", value: $pipeline.softness, in: 0...4)
-                row("Quality") {
-                    Picker("Quality", selection: $pipeline.quality) {
-                        ForEach(SegmentationQuality.allCases) { Text($0.title).tag($0) }
-                    }
-                    .pickerStyle(.segmented)
-                }
-                row("Low delay") {
-                    Toggle("Low delay", isOn: $pipeline.lowDelay)
-                        .toggleStyle(.switch)
-                        .help("Edges can trail behind when you move quickly.")
-                }
             }
             .disabled(!pipeline.effectOn)
             .foregroundStyle(pipeline.effectOn ? .primary : .secondary)
@@ -148,6 +141,18 @@ struct EffectControls: View {
 
 struct PreviewView: View {
     @ObservedObject var pipeline: Pipeline
+    @State private var dragStart: CGPoint?
+
+    private func moveLayer(_ drag: DragGesture.Value) {
+        let stack = pipeline.layerStack
+        guard let index = stack.layers.firstIndex(where: { $0.id == stack.selected }) else { return }
+        let start = dragStart ?? CGPoint(x: stack.layers[index].x, y: stack.layers[index].y)
+        dragStart = start
+        var layer = stack.layers[index]
+        layer.x = min(1, max(0, start.x + drag.translation.width / 292))
+        layer.y = min(1, max(0, start.y + drag.translation.height / (292 * 9 / 16)))
+        stack.layers[index] = layer
+    }
 
     var body: some View {
         Color.black.opacity(0.85)
@@ -173,6 +178,8 @@ struct PreviewView: View {
                 }
             }
             .clipShape(RoundedRectangle(cornerRadius: 8))
+            .contentShape(Rectangle())
+            .gesture(DragGesture(minimumDistance: 2).onChanged(moveLayer).onEnded { _ in dragStart = nil })
             .accessibilityLabel("Preview of Backdrop Camera")
     }
 
@@ -231,11 +238,11 @@ struct BackgroundGrid: View {
                         .contentShape(Rectangle())
                 }
                 .buttonStyle(.plain)
-                .accessibilityLabel("Add a background image")
-                .help("Add a background image")
+                .accessibilityLabel("Add a picture, GIF or video")
+                .help("Add a picture, GIF or video")
             }
             if library.items.isEmpty {
-                Text("Add a background image")
+                Text("Add a picture, GIF or video")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -243,15 +250,109 @@ struct BackgroundGrid: View {
     }
 
     private func addImage() {
-        let panel = NSOpenPanel()
-        panel.allowedContentTypes = [.image]
-        panel.message = "Choose a background image"
-        let movies = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Movies/backgrounds")
-        if FileManager.default.fileExists(atPath: movies.path) { panel.directoryURL = movies }
-        NSApp.activate(ignoringOtherApps: true)
-        if panel.runModal() == .OK, let url = panel.url, let copied = library.add(url) {
+        if let url = MediaPanel.choose("Choose a picture, GIF or video"), let copied = library.add(url) {
             pipeline.backgroundURL = copied
         }
+    }
+}
+
+enum MediaPanel {
+    static func choose(_ message: String) -> URL? {
+        let panel = NSOpenPanel()
+        panel.allowedContentTypes = MediaFile.contentTypes
+        panel.message = message
+        NSApp.activate(ignoringOtherApps: true)
+        return panel.runModal() == .OK ? panel.url : nil
+    }
+}
+
+struct LayerList: View {
+    @ObservedObject var stack: LayerStack
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Text("Layers")
+                Spacer()
+                Button {
+                    if let url = MediaPanel.choose("Choose a picture, GIF or video for a new layer") { stack.add(url) }
+                } label: {
+                    Image(systemName: "plus")
+                }
+                .buttonStyle(.borderless)
+                .accessibilityLabel("Add a layer")
+                .help("Add a picture, GIF or video behind or in front of you")
+            }
+            // The front layer is on top, as in image editors.
+            ForEach(stack.layers.reversed()) { layer in
+                if let index = stack.layers.firstIndex(where: { $0.id == layer.id }) {
+                    row(layer, $stack.layers[index])
+                }
+            }
+        }
+    }
+
+    private func row(_ layer: Layer, _ binding: Binding<Layer>) -> some View {
+        let selected = stack.selected == layer.id
+        return VStack(spacing: 8) {
+            HStack(spacing: 8) {
+                Button {
+                    stack.selected = selected ? nil : layer.id
+                } label: {
+                    HStack(spacing: 8) {
+                        Thumbnail(image: stack.thumbnails[layer.id], selected: selected).frame(width: 44)
+                        Text(layer.file.deletingPathExtension().lastPathComponent)
+                            .font(.callout)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                        Spacer(minLength: 0)
+                    }
+                    .contentShape(Rectangle())
+                }
+                .buttonStyle(.plain)
+                .accessibilityAddTraits(selected ? .isSelected : [])
+                icon(layer.visible ? "eye" : "eye.slash", layer.visible ? "Hide" : "Show") { binding.wrappedValue.visible.toggle() }
+                icon("trash", "Remove") { stack.remove(layer) }
+            }
+            if selected {
+                Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 8) {
+                    GridRow {
+                        Text("Place")
+                        HStack(spacing: 6) {
+                            Picker("Place", selection: binding.inFront) {
+                                Text("Behind me").tag(false)
+                                Text("In front").tag(true)
+                            }
+                            .pickerStyle(.segmented)
+                            .labelsHidden()
+                            icon("arrow.up", "Move up") { stack.move(layer, by: 1) }.disabled(stack.layers.last?.id == layer.id)
+                            icon("arrow.down", "Move down") { stack.move(layer, by: -1) }.disabled(stack.layers.first?.id == layer.id)
+                        }
+                    }
+                    GridRow {
+                        Text("Size")
+                        Slider(value: binding.size, in: 0.05...1).accessibilityLabel("Size")
+                    }
+                    GridRow {
+                        Text("Opacity")
+                        Slider(value: binding.opacity, in: 0.1...1).accessibilityLabel("Opacity")
+                    }
+                }
+                .font(.callout)
+                .controlSize(.small)
+                Text("Drag it in the preview to move it.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+            }
+        }
+    }
+
+    private func icon(_ name: String, _ title: String, action: @escaping () -> Void) -> some View {
+        Button(action: action) { Image(systemName: name).frame(width: 18, height: 18) }
+            .buttonStyle(.borderless)
+            .accessibilityLabel(title)
+            .help(title)
     }
 }
 

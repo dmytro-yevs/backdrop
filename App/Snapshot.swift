@@ -28,7 +28,7 @@ enum Snapshot {
             pipeline.style = .blur
             await wait(2)
             pipeline.snapshotOutput(to: dir.appendingPathComponent("out-blur.png"))
-            log.append("blur accurate: \(pipeline.stats)")
+            log.append("blur: \(pipeline.stats)")
             await shootPanel("panel-blur")
 
             pipeline.style = .image
@@ -39,7 +39,7 @@ enum Snapshot {
             }
             await wait(2)
             pipeline.snapshotOutput(to: dir.appendingPathComponent("out-image.png"))
-            log.append("image accurate: \(pipeline.stats)")
+            log.append("image: \(pipeline.stats)")
             log.append("library: \(model.library.items.map(\.url.lastPathComponent)) selected: \(pipeline.backgroundURL?.lastPathComponent ?? "none")")
             await shootPanel("panel-image")
             pipeline.imageBlur = 0.5
@@ -49,13 +49,6 @@ enum Snapshot {
             pipeline.systemBackgroundOn = true
             await shootPanel("panel-system-background")
             pipeline.imageBlur = 0
-
-            for quality in [SegmentationQuality.balanced, .fast] {
-                pipeline.quality = quality
-                await wait(2)
-                log.append("image \(quality.rawValue): \(pipeline.stats)")
-            }
-            pipeline.quality = .accurate
 
             pipeline.virtualCameraConnected = false
             model.installer.state = .needsApproval

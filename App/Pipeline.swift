@@ -2,87 +2,26 @@ import AppKit
 import AVFoundation
 import CoreImage
 import Metal
-import Vision
 
 enum BackgroundStyle: String, CaseIterable, Identifiable {
     case blur, image
     var id: Self { self }
-    var title: String { self == .blur ? "Blur" : "Image" }
-}
-
-enum SegmentationQuality: String, CaseIterable, Identifiable {
-    case fast, balanced, accurate
-    var id: Self { self }
-    var title: String { rawValue.capitalized }
-    var level: VNGeneratePersonSegmentationRequest.QualityLevel {
-        switch self {
-        case .fast: .fast
-        case .balanced: .balanced
-        case .accurate: .accurate
-        }
-    }
+    var title: String { self == .blur ? "Blur" : "Media" }
 }
 
 enum CameraState: Equatable {
     case starting, running, noCamera, denied
 }
 
-/// The person mask of one frame. `buffer` is valid once `ready` is done.
-private final class PersonMask {
-    let ready = DispatchGroup()
-    let arrived: CFTimeInterval
-    var buffer: CVPixelBuffer?
-
-    init(arrived: CFTimeInterval) { self.arrived = arrived }
-}
-
-/// Segments one frame at a time on its own queue, so several frames can be in flight.
-private final class Segmenter {
-    private let request = VNGeneratePersonSegmentationRequest()
-    private let handler = VNSequenceRequestHandler()
-    private let queue = DispatchQueue(label: "com.anetrebskii.backdrop.segmentation", qos: .userInteractive)
-    private let lock = NSLock()
-    private var pending = 0
-
-    init() { request.outputPixelFormat = kCVPixelFormatType_OneComponent8 }
-
-    var isIdle: Bool {
-        lock.lock()
-        defer { lock.unlock() }
-        return pending == 0
-    }
-
-    func segment(_ pixelBuffer: CVPixelBuffer, arrived: CFTimeInterval, level: VNGeneratePersonSegmentationRequest.QualityLevel, completion: @escaping (PersonMask) -> Void) -> PersonMask {
-        let mask = PersonMask(arrived: arrived)
-        mask.ready.enter()
-        lock.lock()
-        pending += 1
-        lock.unlock()
-        queue.async {
-            self.request.qualityLevel = level
-            if (try? self.handler.perform([self.request], on: pixelBuffer)) != nil {
-                mask.buffer = self.request.results?.first?.pixelBuffer
-            }
-            self.lock.lock()
-            self.pending -= 1
-            self.lock.unlock()
-            if mask.buffer != nil { completion(mask) }
-            mask.ready.leave()
-        }
-        return mask
-    }
-}
-
 private struct RenderSettings {
     var effectOn = true
     var style: BackgroundStyle = .blur
-    var quality: SegmentationQuality = .balanced
     var softness = 1.0
     var blurStrength = 0.5
-    var background: CVPixelBuffer?
+    var imageBlur = 0.0
+    var background: Media?
+    var layers: [(layer: Layer, media: Media)] = []
     var size = Pipeline.size720
-    var maskInterval = 1
-    var lowDelay = true
 }
 
 final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -93,15 +32,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var cameras: [AVCaptureDevice] = []
     @Published var cameraID = "" { didSet { if cameraID != oldValue { configureSession() } } }
     @Published var effectOn: Bool { didSet { defaults.set(effectOn, forKey: "effectOn"); pushSettings() } }
-    @Published var style: BackgroundStyle { didSet { defaults.set(style.rawValue, forKey: "style"); pushSettings() } }
-    @Published var quality: SegmentationQuality { didSet { defaults.set(quality.rawValue, forKey: "quality"); pushSettings() } }
+    @Published var style: BackgroundStyle { didSet { defaults.set(style.rawValue, forKey: "style"); pushSettings(); updatePlayback() } }
     @Published var softness: Double { didSet { defaults.set(softness, forKey: "softness"); pushSettings() } }
     @Published var blurStrength: Double { didSet { defaults.set(blurStrength, forKey: "blurStrength"); pushSettings() } }
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
     @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock() } }
-    @Published var maskInterval: Int { didSet { defaults.set(maskInterval, forKey: "maskInterval"); pushSettings() } }
-    @Published var lowDelay: Bool { didSet { defaults.set(lowDelay, forKey: "lowDelay"); pushSettings() } }
-    @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); blurBackground() } }
+    @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); pushSettings() } }
     @Published var preview: CGImage?
     @Published var stats = ""
     @Published var cameraState: CameraState = .starting
@@ -118,20 +54,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let videoQueue = DispatchQueue(label: "com.anetrebskii.backdrop.video", qos: .userInteractive)
     private let compositor = try! Compositor(device: MTLCreateSystemDefaultDevice()!)
     private let ciContext = CIContext(mtlDevice: MTLCreateSystemDefaultDevice()!, options: [.cacheIntermediates: false])
-    // Balanced segmentation alone takes most of a 30 fps frame. Overlapping two frames keeps the
-    // full rate while every frame gets its own mask. Beyond two, frames are dropped, not queued.
-    private static let framesInFlight = 2
-    private let segmenters = (0..<Pipeline.framesInFlight).map { _ in Segmenter() }
-    private let slots = DispatchSemaphore(value: Pipeline.framesInFlight)
-    private let renderQueue = DispatchQueue(label: "com.anetrebskii.backdrop.render", qos: .userInteractive)
-    private var captured = 0
-    private var latestMask: PersonMask?
-    private var finishedMask: PersonMask?
+    private var matte: PersonMatte?
+    let layerStack = LayerStack()
     private let sink = VirtualCameraSink()
     private let lock = NSLock()
     private var settings = RenderSettings()
-    private var sourceBackground: CIImage?
-    private var backgroundImage: CVPixelBuffer?
+    private var background: Media?
     private var outputPool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
     private var reconnectTimer: Timer?
@@ -139,7 +67,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private var started = false
     private var frames = 0
     private var delay = 0.0
-    private var lastMask: CVPixelBuffer?
     private var previewWanted = false
     private var frameInterval = 1.0 / 30
     private var nextFrameTime = 0.0
@@ -149,12 +76,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     override init() {
         effectOn = defaults.object(forKey: "effectOn") as? Bool ?? true
         style = BackgroundStyle(rawValue: defaults.string(forKey: "style") ?? "") ?? .blur
-        quality = SegmentationQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? .balanced
         softness = defaults.object(forKey: "softness") as? Double ?? 1.0
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
-        maskInterval = defaults.object(forKey: "maskInterval") as? Int ?? 1
-        lowDelay = defaults.object(forKey: "lowDelay") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
         frameInterval = 1 / Double(rate)
@@ -163,6 +87,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: videoQueue)
+        layerStack.onChange = { [weak self] _ in self?.pushSettings() }
+        // Loading the model takes a moment; frames wait for it, so the real background never shows.
+        videoQueue.async { self.matte = try! PersonMatte() }
         loadBackground()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasDisconnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
@@ -217,7 +144,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private func setOutputSize(_ size: CGSize) {
         guard size != outputSize else { return }
         outputSize = size
-        blurBackground()
+        pushSettings()
         sessionQueue.async {
             guard !self.session.inputs.isEmpty else { return }
             self.session.beginConfiguration()
@@ -235,6 +162,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let want = panelVisible || viewerActive
         guard want != wantsCapture, fixtureTimer == nil else { return }
         wantsCapture = want
+        updatePlayback()
         sessionQueue.async {
             if want, !self.session.inputs.isEmpty, !self.session.isRunning {
                 self.session.startRunning()
@@ -243,6 +171,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             }
         }
         if !want { stats = "" }
+    }
+
+    private func updatePlayback() {
+        let playing = wantsCapture || fixtureTimer != nil
+        background?.setPlaying(playing && style == .image)
+        layerStack.setPlaying(playing)
     }
 
     func refreshCameras() {
@@ -273,10 +207,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
         timer.schedule(deadline: .now(), repeating: 1.0 / 30)
         timer.setEventHandler { [weak self] in
-            self?.enqueue(buffer, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            self?.process(buffer, time: CMClockGetTime(CMClockGetHostTimeClock()))
         }
         timer.resume()
         fixtureTimer = timer
+        updatePlayback()
     }
 
     private func configureSession() {
@@ -304,32 +239,13 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func loadBackground() {
-        sourceBackground = backgroundURL.flatMap { CIImage(contentsOf: $0, options: [.applyOrientationProperty: true]) }
-        blurBackground()
-    }
-
-    private func blurBackground() {
-        let rect = CGRect(origin: .zero, size: outputSize)
-        backgroundImage = nil
-        if let source = sourceBackground {
-            var image = source.transformed(by: Self.fillTransform(from: source.extent, to: outputSize)).cropped(to: rect)
-            if imageBlur > 0 {
-                image = image.clampedToExtent().applyingGaussianBlur(sigma: imageBlur * 40 * outputSize.width / 1920).cropped(to: rect)
-            }
-            var buffer: CVPixelBuffer?
-            let attrs: [String: Any] = [kCVPixelBufferIOSurfacePropertiesKey as String: [:], kCVPixelBufferMetalCompatibilityKey as String: true]
-            CVPixelBufferCreate(kCFAllocatorDefault, Int(rect.width), Int(rect.height), kCVPixelFormatType_32BGRA, attrs as CFDictionary, &buffer)
-            if let buffer {
-                let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
-                ciContext.render(image, to: buffer, bounds: rect, colorSpace: sRGB)
-                backgroundImage = buffer
-            }
-        }
+        background = backgroundURL.flatMap(MediaFile.open)
         pushSettings()
+        updatePlayback()
     }
 
     private func pushSettings() {
-        let next = RenderSettings(effectOn: effectOn, style: style, quality: quality, softness: softness, blurStrength: blurStrength, background: backgroundImage, size: outputSize, maskInterval: maskInterval, lowDelay: lowDelay)
+        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, size: outputSize)
         lock.lock()
         settings = next
         lock.unlock()
@@ -351,51 +267,16 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         lock.unlock()
         if seconds + 0.008 < nextFrameTime { return }
         nextFrameTime = max(nextFrameTime + interval, seconds)
-        enqueue(pixelBuffer, time: time)
+        process(pixelBuffer, time: time)
     }
 
-    /// Starts segmentation and queues the render in capture order. Called on `videoQueue`.
-    func enqueue(_ pixelBuffer: CVPixelBuffer, time: CMTime) {
+    /// Called on `videoQueue`.
+    private func process(_ pixelBuffer: CVPixelBuffer, time: CMTime) {
         let arrived = CACurrentMediaTime()
-        guard slots.wait(timeout: .now()) == .success else { return }
         lock.lock()
         let current = settings
         let wantPreview = previewWanted
         lock.unlock()
-
-        var mask: PersonMask?
-        if current.effectOn {
-            let due = captured % current.maskInterval == 0 || !isFresh(latestMask, at: arrived)
-            // A busy segmenter is only used when there is no mask at all to fall back on.
-            if due, let segmenter = segmenters.first(where: \.isIdle) ?? (isFresh(latestMask, at: arrived) ? nil : segmenters[0]) {
-                latestMask = segmenter.segment(pixelBuffer, arrived: arrived, level: current.quality.level) { [weak self] in self?.finished($0) }
-            }
-            lock.lock()
-            let ready = finishedMask
-            lock.unlock()
-            mask = current.lowDelay && isFresh(ready, at: arrived) ? ready : latestMask
-        }
-        captured += 1
-        renderQueue.async {
-            mask?.ready.wait()
-            self.process(pixelBuffer, mask: mask?.buffer, settings: current, time: time, arrived: arrived, wantPreview: wantPreview)
-            self.slots.signal()
-        }
-    }
-
-    private func finished(_ mask: PersonMask) {
-        lock.lock()
-        if mask.arrived > finishedMask?.arrived ?? 0 { finishedMask = mask }
-        lock.unlock()
-    }
-
-    /// An old mask, for example from before the camera paused, would uncover the background.
-    private func isFresh(_ mask: PersonMask?, at time: CFTimeInterval) -> Bool {
-        guard let mask else { return false }
-        return time - mask.arrived < 0.3
-    }
-
-    private func process(_ pixelBuffer: CVPixelBuffer, mask: CVPixelBuffer?, settings current: RenderSettings, time: CMTime, arrived: CFTimeInterval, wantPreview: Bool) {
 
         if poolSize != current.size {
             let attrs: [String: Any] = [
@@ -413,21 +294,18 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         var outputBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPool, &outputBuffer) == kCVReturnSuccess, let outputBuffer else { return }
 
-        if let mask { lastMask = mask }
-        if current.effectOn, let maskBuffer = lastMask {
+        if current.effectOn {
+            // Without a mask the frame is dropped: showing it would uncover the background.
+            guard let mask = matte?.mask(for: pixelBuffer) else { return }
             let scale = Float(current.size.width / 1920)
-            var softness = Float(current.softness) * scale
-            if current.quality == .fast {
-                // Hides the coarse pixels of the fast mask.
-                softness = max(softness, Float(current.size.width) / Float(CVPixelBufferGetWidth(maskBuffer)))
-            }
             let background: Compositor.Background
-            if current.style == .image, let image = current.background, CVPixelBufferGetWidth(image) == Int(current.size.width) {
-                background = .image(image)
+            if current.style == .image, let picture = current.background?.current {
+                background = .media(picture, radius: Float(current.imageBlur) * 96 * scale)
             } else {
                 background = .blur(radius: Float(16 + current.blurStrength * 80) * scale)
             }
-            guard compositor.render(frame: pixelBuffer, mask: maskBuffer, background: background, softness: softness, to: outputBuffer) else { return }
+            let layers = current.layers.compactMap { item in item.media.current.map { (item.layer, $0) } }
+            guard compositor.render(frame: pixelBuffer, mask: mask, background: background, layers: layers, softness: Float(current.softness) * scale, to: outputBuffer) else { return }
         } else {
             let source = CIImage(cvPixelBuffer: pixelBuffer)
             let frame = source.transformed(by: Self.fillTransform(from: source.extent, to: current.size))
@@ -462,7 +340,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func stopForSnapshot(state: CameraState) {
         fixtureTimer?.cancel()
         videoQueue.sync {}
-        renderQueue.sync {}
         DispatchQueue.main.async {
             self.preview = nil
             self.stats = ""
@@ -471,7 +348,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     func snapshotOutput(to url: URL) {
-        renderQueue.sync {
+        videoQueue.sync {
             guard let lastOutput else { return }
             let image = CIImage(cvPixelBuffer: lastOutput)
             try? ciContext.writePNGRepresentation(of: image, to: url, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)
