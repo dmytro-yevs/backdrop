@@ -27,15 +27,62 @@ enum CameraState: Equatable {
     case starting, running, noCamera, denied
 }
 
+/// The person mask of one frame. `buffer` is valid once `ready` is done.
+private final class PersonMask {
+    let ready = DispatchGroup()
+    let arrived: CFTimeInterval
+    var buffer: CVPixelBuffer?
+
+    init(arrived: CFTimeInterval) { self.arrived = arrived }
+}
+
+/// Segments one frame at a time on its own queue, so several frames can be in flight.
+private final class Segmenter {
+    private let request = VNGeneratePersonSegmentationRequest()
+    private let handler = VNSequenceRequestHandler()
+    private let queue = DispatchQueue(label: "com.anetrebskii.backdrop.segmentation", qos: .userInteractive)
+    private let lock = NSLock()
+    private var pending = 0
+
+    init() { request.outputPixelFormat = kCVPixelFormatType_OneComponent8 }
+
+    var isIdle: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return pending == 0
+    }
+
+    func segment(_ pixelBuffer: CVPixelBuffer, arrived: CFTimeInterval, level: VNGeneratePersonSegmentationRequest.QualityLevel, completion: @escaping (PersonMask) -> Void) -> PersonMask {
+        let mask = PersonMask(arrived: arrived)
+        mask.ready.enter()
+        lock.lock()
+        pending += 1
+        lock.unlock()
+        queue.async {
+            self.request.qualityLevel = level
+            if (try? self.handler.perform([self.request], on: pixelBuffer)) != nil {
+                mask.buffer = self.request.results?.first?.pixelBuffer
+            }
+            self.lock.lock()
+            self.pending -= 1
+            self.lock.unlock()
+            if mask.buffer != nil { completion(mask) }
+            mask.ready.leave()
+        }
+        return mask
+    }
+}
+
 private struct RenderSettings {
     var effectOn = true
     var style: BackgroundStyle = .blur
-    var quality: SegmentationQuality = .accurate
+    var quality: SegmentationQuality = .balanced
     var softness = 1.0
     var blurStrength = 0.5
-    var background: CIImage?
+    var background: CVPixelBuffer?
     var size = Pipeline.size720
     var maskInterval = 1
+    var lowDelay = true
 }
 
 final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSampleBufferDelegate {
@@ -53,6 +100,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
     @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock() } }
     @Published var maskInterval: Int { didSet { defaults.set(maskInterval, forKey: "maskInterval"); pushSettings() } }
+    @Published var lowDelay: Bool { didSet { defaults.set(lowDelay, forKey: "lowDelay"); pushSettings() } }
     @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); blurBackground() } }
     @Published var preview: CGImage?
     @Published var stats = ""
@@ -68,21 +116,29 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let session = AVCaptureSession()
     private let output = AVCaptureVideoDataOutput()
     private let videoQueue = DispatchQueue(label: "com.anetrebskii.backdrop.video", qos: .userInteractive)
+    private let compositor = try! Compositor(device: MTLCreateSystemDefaultDevice()!)
     private let ciContext = CIContext(mtlDevice: MTLCreateSystemDefaultDevice()!, options: [.cacheIntermediates: false])
-    private let request = VNGeneratePersonSegmentationRequest()
-    private let sequenceHandler = VNSequenceRequestHandler()
+    // Balanced segmentation alone takes most of a 30 fps frame. Overlapping two frames keeps the
+    // full rate while every frame gets its own mask. Beyond two, frames are dropped, not queued.
+    private static let framesInFlight = 2
+    private let segmenters = (0..<Pipeline.framesInFlight).map { _ in Segmenter() }
+    private let slots = DispatchSemaphore(value: Pipeline.framesInFlight)
+    private let renderQueue = DispatchQueue(label: "com.anetrebskii.backdrop.render", qos: .userInteractive)
+    private var captured = 0
+    private var latestMask: PersonMask?
+    private var finishedMask: PersonMask?
     private let sink = VirtualCameraSink()
     private let lock = NSLock()
     private var settings = RenderSettings()
     private var sourceBackground: CIImage?
-    private var backgroundImage: CIImage?
+    private var backgroundImage: CVPixelBuffer?
     private var outputPool: CVPixelBufferPool?
     private var poolSize = CGSize.zero
     private var reconnectTimer: Timer?
     private var fixtureTimer: DispatchSourceTimer?
     private var started = false
     private var frames = 0
-    private var segmentationTime = 0.0
+    private var delay = 0.0
     private var lastMask: CVPixelBuffer?
     private var previewWanted = false
     private var frameInterval = 1.0 / 30
@@ -93,17 +149,17 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     override init() {
         effectOn = defaults.object(forKey: "effectOn") as? Bool ?? true
         style = BackgroundStyle(rawValue: defaults.string(forKey: "style") ?? "") ?? .blur
-        quality = SegmentationQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? .accurate
+        quality = SegmentationQuality(rawValue: defaults.string(forKey: "quality") ?? "") ?? .balanced
         softness = defaults.object(forKey: "softness") as? Double ?? 1.0
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
         maskInterval = defaults.object(forKey: "maskInterval") as? Int ?? 1
+        lowDelay = defaults.object(forKey: "lowDelay") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
         frameInterval = 1 / Double(rate)
         backgroundURL = defaults.string(forKey: "background").map { URL(fileURLWithPath: $0) }
         super.init()
-        request.outputPixelFormat = kCVPixelFormatType_OneComponent8
         output.videoSettings = [kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_32BGRA]
         output.alwaysDiscardsLateVideoFrames = true
         output.setSampleBufferDelegate(self, queue: videoQueue)
@@ -217,7 +273,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let timer = DispatchSource.makeTimerSource(queue: videoQueue)
         timer.schedule(deadline: .now(), repeating: 1.0 / 30)
         timer.setEventHandler { [weak self] in
-            self?.process(buffer, time: CMClockGetTime(CMClockGetHostTimeClock()))
+            self?.enqueue(buffer, time: CMClockGetTime(CMClockGetHostTimeClock()))
         }
         timer.resume()
         fixtureTimer = timer
@@ -266,14 +322,14 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             if let buffer {
                 let sRGB = CGColorSpace(name: CGColorSpace.sRGB)!
                 ciContext.render(image, to: buffer, bounds: rect, colorSpace: sRGB)
-                backgroundImage = CIImage(cvPixelBuffer: buffer, options: [.colorSpace: sRGB])
+                backgroundImage = buffer
             }
         }
         pushSettings()
     }
 
     private func pushSettings() {
-        let next = RenderSettings(effectOn: effectOn, style: style, quality: quality, softness: softness, blurStrength: blurStrength, background: backgroundImage, size: outputSize, maskInterval: maskInterval)
+        let next = RenderSettings(effectOn: effectOn, style: style, quality: quality, softness: softness, blurStrength: blurStrength, background: backgroundImage, size: outputSize, maskInterval: maskInterval, lowDelay: lowDelay)
         lock.lock()
         settings = next
         lock.unlock()
@@ -295,14 +351,51 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         lock.unlock()
         if seconds + 0.008 < nextFrameTime { return }
         nextFrameTime = max(nextFrameTime + interval, seconds)
-        process(pixelBuffer, time: time)
+        enqueue(pixelBuffer, time: time)
     }
 
-    private func process(_ pixelBuffer: CVPixelBuffer, time: CMTime) {
+    /// Starts segmentation and queues the render in capture order. Called on `videoQueue`.
+    func enqueue(_ pixelBuffer: CVPixelBuffer, time: CMTime) {
+        let arrived = CACurrentMediaTime()
+        guard slots.wait(timeout: .now()) == .success else { return }
         lock.lock()
         let current = settings
         let wantPreview = previewWanted
         lock.unlock()
+
+        var mask: PersonMask?
+        if current.effectOn {
+            let due = captured % current.maskInterval == 0 || !isFresh(latestMask, at: arrived)
+            // A busy segmenter is only used when there is no mask at all to fall back on.
+            if due, let segmenter = segmenters.first(where: \.isIdle) ?? (isFresh(latestMask, at: arrived) ? nil : segmenters[0]) {
+                latestMask = segmenter.segment(pixelBuffer, arrived: arrived, level: current.quality.level) { [weak self] in self?.finished($0) }
+            }
+            lock.lock()
+            let ready = finishedMask
+            lock.unlock()
+            mask = current.lowDelay && isFresh(ready, at: arrived) ? ready : latestMask
+        }
+        captured += 1
+        renderQueue.async {
+            mask?.ready.wait()
+            self.process(pixelBuffer, mask: mask?.buffer, settings: current, time: time, arrived: arrived, wantPreview: wantPreview)
+            self.slots.signal()
+        }
+    }
+
+    private func finished(_ mask: PersonMask) {
+        lock.lock()
+        if mask.arrived > finishedMask?.arrived ?? 0 { finishedMask = mask }
+        lock.unlock()
+    }
+
+    /// An old mask, for example from before the camera paused, would uncover the background.
+    private func isFresh(_ mask: PersonMask?, at time: CFTimeInterval) -> Bool {
+        guard let mask else { return false }
+        return time - mask.arrived < 0.3
+    }
+
+    private func process(_ pixelBuffer: CVPixelBuffer, mask: CVPixelBuffer?, settings current: RenderSettings, time: CMTime, arrived: CFTimeInterval, wantPreview: Bool) {
 
         if poolSize != current.size {
             let attrs: [String: Any] = [
@@ -317,59 +410,34 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             poolSize = current.size
         }
         guard let outputPool else { return }
-        let scale = current.size.width / 1920
-        let rect = CGRect(origin: .zero, size: current.size)
-        let source = CIImage(cvPixelBuffer: pixelBuffer)
-        let fill = Self.fillTransform(from: source.extent, to: current.size)
-        let frame = source.transformed(by: fill).cropped(to: rect)
-        var result = frame
-
-        if current.effectOn {
-            request.qualityLevel = current.quality.level
-            let began = CACurrentMediaTime()
-            if frames % current.maskInterval == 0 || lastMask == nil {
-                try? sequenceHandler.perform([request], on: pixelBuffer)
-                lastMask = request.results?.first?.pixelBuffer
-            }
-            segmentationTime += CACurrentMediaTime() - began
-            if let maskBuffer = lastMask {
-                let rawMask = CIImage(cvPixelBuffer: maskBuffer)
-                let toSource = CGAffineTransform(scaleX: source.extent.width / rawMask.extent.width, y: source.extent.height / rawMask.extent.height)
-                var mask = rawMask.transformed(by: toSource.concatenating(fill)).cropped(to: rect)
-                let backgroundMask = mask.applyingFilter("CIColorInvert")
-                mask = mask.applyingFilter("CIColorMatrix", parameters: [
-                    "inputRVector": CIVector(x: 1.45, y: 0, z: 0, w: 0),
-                    "inputGVector": CIVector(x: 0, y: 1.45, z: 0, w: 0),
-                    "inputBVector": CIVector(x: 0, y: 0, z: 1.45, w: 0),
-                    "inputBiasVector": CIVector(x: -0.3, y: -0.3, z: -0.3, w: 0),
-                ]).applyingFilter("CIColorClamp")
-                if current.softness > 0 {
-                    mask = mask.clampedToExtent().applyingGaussianBlur(sigma: current.softness * scale).cropped(to: rect)
-                }
-                let background: CIImage
-                if current.style == .image, let image = current.background, image.extent.size == current.size {
-                    background = image
-                } else {
-                    let sigma = (8 + current.blurStrength * 40) * scale
-                    background = frame
-                        .applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: CIImage.clear.cropped(to: rect), kCIInputMaskImageKey: backgroundMask])
-                        .clampedToExtent()
-                        .applyingGaussianBlur(sigma: sigma)
-                        .unpremultiplyingAlpha()
-                        .settingAlphaOne(in: rect)
-                        .cropped(to: rect)
-                }
-                result = frame.applyingFilter("CIBlendWithMask", parameters: [kCIInputBackgroundImageKey: background, kCIInputMaskImageKey: mask])
-            }
-        }
-
         var outputBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPool, &outputBuffer) == kCVReturnSuccess, let outputBuffer else { return }
-        ciContext.render(result, to: outputBuffer, bounds: rect, colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+
+        if let mask { lastMask = mask }
+        if current.effectOn, let maskBuffer = lastMask {
+            let scale = Float(current.size.width / 1920)
+            var softness = Float(current.softness) * scale
+            if current.quality == .fast {
+                // Hides the coarse pixels of the fast mask.
+                softness = max(softness, Float(current.size.width) / Float(CVPixelBufferGetWidth(maskBuffer)))
+            }
+            let background: Compositor.Background
+            if current.style == .image, let image = current.background, CVPixelBufferGetWidth(image) == Int(current.size.width) {
+                background = .image(image)
+            } else {
+                background = .blur(radius: Float(16 + current.blurStrength * 80) * scale)
+            }
+            guard compositor.render(frame: pixelBuffer, mask: maskBuffer, background: background, softness: softness, to: outputBuffer) else { return }
+        } else {
+            let source = CIImage(cvPixelBuffer: pixelBuffer)
+            let frame = source.transformed(by: Self.fillTransform(from: source.extent, to: current.size))
+            ciContext.render(frame, to: outputBuffer, bounds: CGRect(origin: .zero, size: current.size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
+        }
         sink.send(outputBuffer, presentationTime: time)
         lastOutput = outputBuffer
 
         frames += 1
+        delay += CACurrentMediaTime() - arrived
         if frames % 2 == 0, wantPreview {
             let small = CIImage(cvPixelBuffer: outputBuffer).transformed(by: CGAffineTransform(scaleX: 640 / current.size.width, y: 640 / current.size.width))
             if let image = ciContext.createCGImage(small, from: small.extent) {
@@ -382,11 +450,11 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         let elapsed = CACurrentMediaTime() - statsStart
         if elapsed >= 1 {
             let fps = Double(frames) / elapsed
-            let ms = current.effectOn ? segmentationTime / Double(frames) * 1000 : 0
+            let ms = delay / Double(frames) * 1000
             frames = 0
-            segmentationTime = 0
+            delay = 0
             statsStart = CACurrentMediaTime()
-            let text = current.effectOn ? String(format: "%.0f fps, %.0f ms", fps, ms) : String(format: "%.0f fps", fps)
+            let text = String(format: "%.0f fps, %.0f ms", fps, ms)
             DispatchQueue.main.async { self.stats = text }
         }
     }
@@ -394,6 +462,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     func stopForSnapshot(state: CameraState) {
         fixtureTimer?.cancel()
         videoQueue.sync {}
+        renderQueue.sync {}
         DispatchQueue.main.async {
             self.preview = nil
             self.stats = ""
@@ -402,7 +471,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     func snapshotOutput(to url: URL) {
-        videoQueue.sync {
+        renderQueue.sync {
             guard let lastOutput else { return }
             let image = CIImage(cvPixelBuffer: lastOutput)
             try? ciContext.writePNGRepresentation(of: image, to: url, format: .RGBA8, colorSpace: CGColorSpace(name: CGColorSpace.sRGB)!)

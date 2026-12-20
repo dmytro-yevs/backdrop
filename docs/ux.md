@@ -21,7 +21,7 @@ From top to bottom:
    - Starting: "Starting camera..."
    - No camera: "No camera found. Connect your iPhone or a camera."
    - Permission denied: "Backdrop needs camera access." and button "Open Privacy Settings".
-   - The overlay at bottom left shows frame rate and segmentation time when the effect is on.
+   - The overlay at bottom left shows the frame rate and how long a frame takes from camera to Backdrop Camera.
    - macOS Background warning: when the system Background video effect is on for Backdrop, a row under the preview shows a yellow warning icon, "macOS Background is on", "It replaces your background before Backdrop does. Turn off Background in Video Effects." and an "Open" button that opens the system Video Effects panel. It disappears within a second of the effect being turned off.
 3. Background row: label "Background" and a segmented control "Blur" / "Image".
 4. When Image is selected, a row of background thumbnails, 4 per row, then a "+" tile.
@@ -29,8 +29,11 @@ From top to bottom:
    - "+" opens a file panel for images; the chosen file is copied into Backdrop's library and selected.
    - Right-click a thumbnail: "Remove". The file goes to the Trash, so it can be restored.
    - Empty library: only the "+" tile, with the caption "Add a background image".
-   - When an image is selected, a "Blur" slider under the thumbnails blurs it, from sharp (default) to strongly blurred. The preview updates while dragging.
-5. Footer: status of Backdrop Camera, and the gear and Quit buttons.
+5. Effect controls, so that everyday changes do not need the Settings window. The preview updates while dragging.
+   - "Blur" slider: blur strength, or with a selected image how much the image is blurred, from sharp (default) to strongly blurred. Hidden while no image is selected.
+   - "Edge softness" slider, "Quality" (Fast, Balanced, Accurate) and "Low delay" switch. Dimmed while the effect is off.
+   - "Frame rate" (15, 24, 30).
+6. Footer: status of Backdrop Camera, and the gear and Quit buttons.
    - Installed: green dot, "Backdrop Camera is ready" and "Choose it as the camera in your video app."
    - Not installed: grey dot, "Backdrop Camera is not installed" and an "Install" button.
    - Waiting for approval: "Approve Backdrop Camera", "Allow Backdrop in System Settings > General > Login Items & Extensions." and an "Open" button.
@@ -40,12 +43,12 @@ From top to bottom:
 Standard macOS Settings with three tabs.
 
 - General: Camera picker; "Open at login" switch.
-- Effect: Quality (Fast, Balanced, Accurate; default Accurate) with the caption "Accurate gives the cleanest hair and edges and uses the most power."; Frame rate (15, 24, 30 fps; default 30) with the caption "A lower frame rate uses less power. Motion looks less smooth."; Update edges (Every frame, Every 2nd, Every 3rd; default Every frame) with the caption "Updating less often uses less power. Edges can lag behind when you move quickly."; Edge softness slider (Sharp to Soft); Blur strength slider (Light to Strong).
+- Effect: Quality (Fast, Balanced, Accurate; default Balanced) with the caption "Accurate gives the cleanest hair and edges, but uses the most power and can lower the frame rate."; Frame rate (15, 24, 30 fps; default 30) with the caption "A lower frame rate uses less power. Motion looks less smooth."; Update edges (Every frame, Every 2nd, Every 3rd; default Every frame) with the caption "Updating less often uses less power. Edges can lag behind when you move quickly."; Low delay switch (default on) with the caption "Sends each frame without waiting for its own edges. Edges can trail behind when you move quickly."; Edge softness slider (Sharp to Soft); Blur strength slider (Light to Strong).
 - Camera: Backdrop Camera status, Install or Uninstall. Uninstall asks for confirmation: "Uninstall Backdrop Camera? Video apps using it will lose the picture." with the buttons "Uninstall" (destructive) and "Cancel" (default).
 
 ## Persistence
 
-All choices persist across launches: switch, style, selected image, image blur, camera, quality, frame rate, edge update rate, softness and blur strength.
+All choices persist across launches: switch, style, selected image, image blur, camera, quality, frame rate, edge update rate, low delay, softness and blur strength.
 
 ## Permissions
 

@@ -81,7 +81,7 @@ struct EffectSettings: View {
                 }
                 .pickerStyle(.segmented)
             } footer: {
-                Text("Accurate gives the cleanest hair and edges and uses the most power.")
+                Text("Accurate gives the cleanest hair and edges, but uses the most power and can lower the frame rate.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -106,6 +106,13 @@ struct EffectSettings: View {
                 .pickerStyle(.segmented)
             } footer: {
                 Text("Updating less often uses less power. Edges can lag behind when you move quickly.")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Section {
+                Toggle("Low delay", isOn: $pipeline.lowDelay)
+            } footer: {
+                Text("Sends each frame without waiting for its own edges. Edges can trail behind when you move quickly.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

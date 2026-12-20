@@ -53,16 +53,8 @@ struct PanelView: View {
                 BackgroundGrid(pipeline: pipeline, library: library)
                     .disabled(!pipeline.effectOn)
                     .opacity(pipeline.effectOn ? 1 : 0.5)
-                if pipeline.backgroundURL != nil {
-                    HStack(spacing: 8) {
-                        Text("Blur")
-                        Slider(value: $pipeline.imageBlur, in: 0...1)
-                            .controlSize(.small)
-                    }
-                    .disabled(!pipeline.effectOn)
-                    .foregroundStyle(pipeline.effectOn ? .primary : .secondary)
-                }
             }
+            EffectControls(pipeline: pipeline)
             Divider()
             CameraStatusRow(pipeline: pipeline, installer: installer)
             Divider()
@@ -100,6 +92,56 @@ extension PanelView {
         openSettings()
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
             NSApp.windows.first { $0.identifier?.rawValue == "com_apple_SwiftUI_Settings_window" }?.makeKeyAndOrderFront(nil)
+        }
+    }
+}
+
+struct EffectControls: View {
+    @ObservedObject var pipeline: Pipeline
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 12, verticalSpacing: 10) {
+            Group {
+                if pipeline.style == .blur {
+                    slider("Blur", value: $pipeline.blurStrength, in: 0...1)
+                } else if pipeline.backgroundURL != nil {
+                    slider("Blur", value: $pipeline.imageBlur, in: 0...1)
+                }
+                slider("Edge softness", value: $pipeline.softness, in: 0...4)
+                row("Quality") {
+                    Picker("Quality", selection: $pipeline.quality) {
+                        ForEach(SegmentationQuality.allCases) { Text($0.title).tag($0) }
+                    }
+                    .pickerStyle(.segmented)
+                }
+                row("Low delay") {
+                    Toggle("Low delay", isOn: $pipeline.lowDelay)
+                        .toggleStyle(.switch)
+                        .help("Edges can trail behind when you move quickly.")
+                }
+            }
+            .disabled(!pipeline.effectOn)
+            .foregroundStyle(pipeline.effectOn ? .primary : .secondary)
+            row("Frame rate") {
+                Picker("Frame rate", selection: $pipeline.frameRate) {
+                    ForEach([15, 24, 30], id: \.self) { Text("\($0)").tag($0) }
+                }
+                .pickerStyle(.segmented)
+            }
+        }
+        .controlSize(.small)
+    }
+
+    private func slider(_ title: String, value: Binding<Double>, in range: ClosedRange<Double>) -> some View {
+        row(title) { Slider(value: value, in: range).accessibilityLabel(title) }
+    }
+
+    private func row<Control: View>(_ title: String, @ViewBuilder control: () -> Control) -> some View {
+        GridRow {
+            Text(title).font(.body)
+            control()
+                .labelsHidden()
+                .frame(maxWidth: .infinity, alignment: .trailing)
         }
     }
 }
