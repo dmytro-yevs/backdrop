@@ -1,6 +1,7 @@
 import CoreVideo
 import Metal
 import MetalPerformanceShaders
+import QuartzCore
 
 /// Puts the person and the layers over a blurred or replaced background in one GPU command buffer.
 final class Compositor {
@@ -28,6 +29,8 @@ final class Compositor {
     private static let shrink = 4
     private let device: MTLDevice
     private let commands: MTLCommandQueue
+    private let clean: MTLComputePipelineState
+    private let polish: MTLComputePipelineState
     private let gather: MTLComputePipelineState
     private let lens: MTLComputePipelineState
     private let drawBackdrop: MTLRenderPipelineState
@@ -36,6 +39,10 @@ final class Compositor {
     private let noMask: MTLTexture
     private var cache: CVMetalTextureCache?
     private var small: [MTLTexture] = []
+    /// The last two cleaned frames, the newest first, and the polished one.
+    private var cleaned: [MTLTexture] = []
+    private var polished: MTLTexture?
+    private var lastPrepared = 0.0
     private var smooth: (sigma: Float, filter: MPSImageGaussianBlur)?
 
     init(device: MTLDevice) throws {
@@ -46,6 +53,8 @@ final class Compositor {
         func pipeline(_ name: String) throws -> MTLComputePipelineState {
             try device.makeComputePipelineState(function: library.makeFunction(name: name)!)
         }
+        clean = try pipeline("clean")
+        polish = try pipeline("polish")
         gather = try pipeline("gather")
         lens = try pipeline("lens")
         func drawing(_ name: String) throws -> MTLRenderPipelineState {
@@ -68,26 +77,52 @@ final class Compositor {
         CVMetalTextureCacheCreate(kCFAllocatorDefault, nil, device, nil, &cache)
     }
 
+    /// Removes noise from the frame and touches it up. Starts the GPU and returns at once, so that this
+    /// work runs while the mask is being made. Call before `render` for the same frame.
+    func prepare(frame: CVPixelBuffer, touchUp: TouchUp) {
+        guard let source = texture(frame, .bgra8Unorm_srgb), let buffer = commands.makeCommandBuffer() else { return }
+        if cleaned.first?.width != source.metal.width || cleaned.first?.height != source.metal.height {
+            cleaned = (0..<2).map { _ in makeTexture(width: source.metal.width, height: source.metal.height) }
+            polished = makeTexture(width: source.metal.width, height: source.metal.height)
+            lastPrepared = 0
+        }
+        guard let polished else { return }
+        var parameters = Parameters()
+        // After a pause there is no earlier frame to average with.
+        let now = CACurrentMediaTime()
+        parameters.opacity = now - lastPrepared < 0.3 ? 1 : 0
+        lastPrepared = now
+        if touchUp.isOn {
+            parameters.tone = tone(touchUp)
+            parameters.skin = Float(touchUp.skin)
+        }
+        run(clean, in: buffer, [source.metal, cleaned[0], cleaned[1]], &parameters)
+        cleaned.swapAt(0, 1)
+        run(polish, in: buffer, [cleaned[0], polished], &parameters)
+        buffer.addCompletedHandler { _ in withExtendedLifetime(source.owner) {} }
+        buffer.commit()
+    }
+
+    private func tone(_ touchUp: TouchUp) -> SIMD4<Float> {
+        SIMD4(Float(touchUp.light), Float(touchUp.warmth), Float(touchUp.color), Float(touchUp.sharpness))
+    }
+
     /// Returns once `output` is finished. `softness` is in output pixels. Layers are drawn in order.
     func render(frame: CVPixelBuffer, mask: CVPixelBuffer, background: Background, layers: [(layer: Layer, picture: CVPixelBuffer)], touchUp: TouchUp, softness: Float, to output: CVPixelBuffer) -> Bool {
         let size = SIMD2(Float(CVPixelBufferGetWidth(output)), Float(CVPixelBufferGetHeight(output)))
-        guard let source = texture(frame, .bgra8Unorm_srgb), let coverage = texture(mask, .r16Float),
+        guard let polished, let source = texture(frame, .bgra8Unorm_srgb), let coverage = texture(mask, .r16Float),
               let target = texture(output, .bgra8Unorm_srgb, usage: .renderTarget),
               let buffer = commands.makeCommandBuffer() else { return false }
         var held: [CVMetalTexture] = [source.owner, coverage.owner, target.owner]
         var person = Self.fill(source.metal, size)
         person.softness = person.scale / size * softness
-        if touchUp.isOn {
-            person.tone = SIMD4(Float(touchUp.light), Float(touchUp.warmth), Float(touchUp.color), Float(touchUp.sharpness))
-            person.skin = Float(touchUp.skin)
-        }
         // The blurred room is lit like the person; a chosen picture keeps its own colors.
         var backdropParameters = Parameters()
 
         var backdrop: MTLTexture?, picture: MTLTexture?, pictureParameters = Parameters()
         switch background {
         case .blur(let radius):
-            backdropParameters.tone = person.tone
+            if touchUp.isOn { backdropParameters.tone = tone(touchUp) }
             backdrop = blur(source.metal, hiding: coverage.metal, person, radius: radius, size, in: buffer)
         case .media(let image, let radius):
             guard let image = texture(image, .bgra8Unorm_srgb) else { return false }
@@ -129,7 +164,7 @@ final class Compositor {
         if let backdrop { draw(drawBackdrop, [backdrop], backdropParameters) }
         if let picture { draw(drawMedia, [picture], pictureParameters) }
         drawLayers(inFront: false)
-        draw(drawPerson, [source.metal, coverage.metal], person)
+        draw(drawPerson, [polished, coverage.metal], person)
         drawLayers(inFront: true)
         encoder.endEncoding()
         buffer.commit()
@@ -179,10 +214,14 @@ final class Compositor {
 
     private func prepareSmallTextures(width: Int, height: Int) {
         guard small.first?.width != width || small.first?.height != height else { return }
+        small = (0..<3).map { _ in makeTexture(width: width, height: height) }
+    }
+
+    private func makeTexture(width: Int, height: Int) -> MTLTexture {
         let descriptor = MTLTextureDescriptor.texture2DDescriptor(pixelFormat: .rgba16Float, width: width, height: height, mipmapped: false)
         descriptor.usage = [.shaderRead, .shaderWrite]
         descriptor.storageMode = .private
-        small = (0..<3).map { _ in device.makeTexture(descriptor: descriptor)! }
+        return device.makeTexture(descriptor: descriptor)!
     }
 
     private func texture(_ buffer: CVPixelBuffer, _ format: MTLPixelFormat, usage: MTLTextureUsage = .shaderRead) -> (metal: MTLTexture, owner: CVMetalTexture)? {
@@ -277,6 +316,71 @@ final class Compositor {
         return 1 - smoothstep(0.7, 1.4, length(away));
     }
 
+    // Averages what stands still over several frames, which removes camera noise without blurring.
+    // Colors are stored as square roots, where noise is about equally strong in dark and bright areas.
+    kernel void clean(texture2d<float> frame [[texture(0)]], texture2d<float> history [[texture(1)]],
+                      texture2d<float, access::write> out [[texture(2)]],
+                      constant Parameters &p [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+        float3 own = sqrt(frame.read(id).rgb);
+        if (p.opacity == 0) { out.write(float4(own, 1), id); return; }
+        int2 last = int2(out.get_width(), out.get_height()) - 1;
+        float3 now = 0, before = 0, low = own, high = own;
+        for (int y = -1; y <= 1; y++) {
+            for (int x = -1; x <= 1; x++) {
+                uint2 at = uint2(clamp(int2(id) + int2(x, y), 0, last));
+                float3 color = sqrt(frame.read(at).rgb);
+                now += color;
+                before += history.read(at).rgb;
+                low = min(low, color);
+                high = max(high, color);
+            }
+        }
+        float3 change = abs(now - before) / 9;
+        float moved = smoothstep(0.018, 0.05, max3(change.r, change.g, change.b));
+        // The old color may not differ more than the neighbors do, or moving edges would leave a trail.
+        float3 old = clamp(history.read(id).rgb, low - 0.01, high + 0.01);
+        out.write(float4(mix(old, own, mix(0.2, 1.0, moved)), 1), id);
+    }
+
+    // Skin, sharpness, light and color, on the whole frame: the mask is not known yet.
+    kernel void polish(texture2d<float> frame [[texture(0)]], texture2d<float, access::write> out [[texture(1)]],
+                       constant Parameters &p [[buffer(0)]], uint2 id [[thread_position_in_grid]]) {
+        float2 at = (float2(id) + 0.5) / float2(out.get_width(), out.get_height());
+        float3 own = frame.read(id).rgb;
+        if (p.skin > 0 || p.tone.w > 0) {
+            // One set of samples gives an average that stops at edges, for skin, and a plain one, for sharpness.
+            float2 texel = 1 / float2(frame.get_width(), frame.get_height());
+            float reach = frame.get_height() / 1080.0 * 13;
+            float3 soft = own, near = own, wide = own;
+            float softTotal = 1, nearTotal = 1;
+            for (int i = 0; i < 32; i++) {
+                float distance = sqrt((i + 0.5) / 32), angle = i * 2.39996323;
+                float3 other = frame.sample(linear, at + float2(cos(angle), sin(angle)) * distance * reach * texel).rgb;
+                float3 change = other - own;
+                float weight = exp(-dot(change, change) * 90);
+                soft += other * weight;
+                softTotal += weight;
+                wide += other;
+                if (i < 6) { near += other; nearTotal += 1; }
+            }
+            soft /= softTotal;
+            // Judged on the average, so single noisy pixels do not flicker in and out.
+            float skin = skinness(wide * wide / (33 * 33));
+            // A share of the texture stays: fully even skin looks like plastic.
+            // Sharpening would also bring out camera noise, so the more of it, the more noise is averaged away first.
+            float calm = max(p.skin * skin * 0.8, p.tone.w * 0.7);
+            float3 smoothed = mix(own, soft, calm);
+            // Fine detail, such as lashes and hair, and wider contrast, which gives a face its shape.
+            // Both are measured on the averaged picture, where the noise is gone but edges remain.
+            float fine = dot(soft - near / nearTotal, lumaWeights), shape = dot(soft - wide / 33, lumaWeights);
+            float edge = smoothstep(0.012, 0.05, abs(shape));
+            float detail = clamp(fine * 1.6, -0.1, 0.1) * edge + clamp(shape * 0.5, -0.06, 0.06) * mix(edge, 1, 0.3);
+            smoothed += detail * p.tone.w * (1 - skin * 0.4);
+            own = saturate(smoothed);
+        }
+        out.write(float4(toned(own * own, p.tone), 1), id);
+    }
+
     fragment float4 backdrop(Corner in [[stage_in]], texture2d<float> blurred [[texture(0)]], constant Parameters &p [[buffer(0)]]) {
         float4 color = blurred.sample(linear, in.at);
         return float4(toned(color.rgb / max(color.a, 1e-3), p.tone), 1);
@@ -306,39 +410,7 @@ final class Compositor {
         }
         float person = saturate((coverage / total - 0.25) / 0.65);
         float3 color = frame.sample(linear, at).rgb;
-        if (person > 0 && (p.skin > 0 || p.tone.w > 0)) {
-            // One set of samples gives an average that stops at edges, for skin, and a plain one, for sharpness.
-            float2 texel = 1 / float2(frame.get_width(), frame.get_height());
-            float reach = frame.get_height() / 1080.0 * 13;
-            float3 own = sqrt(color), soft = own, near = own, wide = own;
-            float softTotal = 1, nearTotal = 1;
-            for (int i = 0; i < 32; i++) {
-                float distance = sqrt((i + 0.5) / 32), angle = i * 2.39996323;
-                float3 other = sqrt(frame.sample(linear, at + float2(cos(angle), sin(angle)) * distance * reach * texel).rgb);
-                float3 change = other - own;
-                float weight = exp(-dot(change, change) * 90);
-                soft += other * weight;
-                softTotal += weight;
-                wide += other;
-                if (i < 6) { near += other; nearTotal += 1; }
-            }
-            soft /= softTotal;
-            // Judged on the average, so single noisy pixels do not flicker in and out.
-            float skin = skinness(wide * wide / (33 * 33));
-            // A share of the texture stays: fully even skin looks like plastic.
-            // Sharpening would also bring out camera noise, so the more of it, the more noise is averaged away first.
-            float calm = max(p.skin * skin * 0.8, p.tone.w * 0.7);
-            float3 smoothed = mix(own, soft, calm);
-            // Fine detail, such as lashes and hair, and wider contrast, which gives a face its shape.
-            // Both are measured on the averaged picture, where the noise is gone but edges remain.
-            float fine = dot(soft - near / nearTotal, lumaWeights), shape = dot(soft - wide / 33, lumaWeights);
-            float edge = smoothstep(0.012, 0.05, abs(shape));
-            float detail = clamp(fine * 1.6, -0.1, 0.1) * edge + clamp(shape * 0.5, -0.06, 0.06) * mix(edge, 1, 0.3);
-            smoothed += detail * p.tone.w * (1 - skin * 0.4);
-            color = saturate(smoothed);
-            color *= color;
-        }
-        return float4(toned(color, p.tone), person);
+        return float4(color, person);
     }
     """
 }

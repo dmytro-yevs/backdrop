@@ -15,7 +15,9 @@ This is a fork of [anetrebskii/backdrop](https://github.com/anetrebskii/backdrop
 
 - **A steady mask.** [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) replaces Apple's person segmentation. It remembers earlier frames, so a chair next to you does not blink in and out of the picture when you move.
 - **Cut by distance.** A depth model sees that a coat on the wall is far behind you. Together with what the room looked like before, this keeps the coat out of your outline even where it touches you.
-- **Lower delay.** The model needs about 12 ms per frame on the Neural Engine instead of 28, so every frame gets its own mask and the mask moves with you.
+- **Lower delay.** The mask is made on the Neural Engine while the GPU already cleans and touches up the same frame, so every frame has its own mask and the mask moves with you. Distances are estimated between frames.
+- **Less noise.** What stands still is averaged over several frames, which removes camera noise without blurring.
+- **Full frame rate.** Cameras that macOS starts at 24 fps are asked for the rate you chose.
 - **Lens-like blur.** The background is spread over a disc, so bright spots become soft discs.
 - **GIF and video backgrounds, and layers** behind or in front of you.
 - **Touch up.** Smoother skin, more light, warmth, color and sharpness, at almost no extra delay.
@@ -26,7 +28,8 @@ Time from camera frame to Backdrop Camera on an Apple M4 with 1080p video at 30 
 | Version | Frame rate | Median delay |
 | --- | --- | --- |
 | Original 0.1.11, Balanced, while another copy was running | 27 fps | 45 ms |
-| This fork | 30 fps | 25 ms |
+| This fork, Best cutout | 30 fps | 19 ms |
+| This fork, Fast cutout | 30 fps | 11 ms |
 
 The camera and the video app add their own delay to this.
 
@@ -36,9 +39,9 @@ This fork has no signed releases, so it uses the camera extension of the origina
 
 1. Download the original **Backdrop.app** from [its releases](https://github.com/anetrebskii/backdrop/releases/latest) and move it to the **Applications** folder.
 2. Open it, click its icon in the menu bar, then **Install**, and allow it in **System Settings > General > Login Items & Extensions > Camera Extensions**.
-3. Quit it, but keep it in Applications: macOS removes the camera together with the app.
-4. [Build **Backdrop Local.app**](#without-an-apple-developer-team), move it to Applications, open it and allow camera access.
-5. In your video app, choose **Backdrop Camera**. Backdrop Local must be running for it to show a picture. Turn off the video app's own background effect, or the picture is processed twice.
+3. Quit it, but keep it in Applications: macOS removes the camera together with the app. To see only one app, hide it: `chflags hidden /Applications/Backdrop.app`.
+4. [Build **Backdrop Studio.app**](#without-an-apple-developer-team), move it to Applications, open it and allow camera access.
+5. In your video app, choose **Backdrop Camera**. Backdrop Studio must be running for it to show a picture. Turn off the video app's own background effect, or the picture is processed twice.
 
 Requires macOS 14 or later.
 
@@ -49,6 +52,7 @@ Requires macOS 14 or later.
 - **Background** is Blur or Media: a picture, GIF or video. Click a thumbnail to use it; **+** adds a file; right-click removes one.
 - **Blur** sets how strong the blur is, or how much your picture or video is blurred.
 - **Edge softness** goes from sharp to soft.
+- **Cutout** is Best, which keeps headphones and other things you wear, or Fast, which has the lowest delay.
 - **Touch up** smooths skin and adjusts light, warmth, color and sharpness. Eyes, hair and clothes stay sharp.
 - **Layers** puts more pictures, GIFs or videos behind or in front of you. Select a layer to change its size and opacity, and drag it in the preview to move it.
 - **Frame rate** is 15, 24 or 30 fps.
@@ -74,7 +78,7 @@ xcodegen generate
 xcodebuild -project Backdrop.xcodeproj -scheme BackdropLocal -configuration Release -derivedDataPath build build
 ```
 
-This builds **Backdrop Local.app**, signed only for this Mac. It has no camera extension of its own and feeds the Backdrop Camera installed by a released Backdrop.app, so keep Backdrop.app in Applications, but quit it first: only one of the two can feed the camera at a time. Install and Uninstall work only in Backdrop.app. macOS may ask for camera access again after each build.
+This builds **Backdrop Studio.app**, this fork's app, signed only for the Mac it is built on. It has no camera extension of its own and feeds the Backdrop Camera installed by a released Backdrop.app, so keep Backdrop.app in Applications, but quit it first: only one of the two can feed the camera at a time. Install and Uninstall work only in Backdrop.app. macOS may ask for camera access again after each build.
 
 ### Test without a camera
 
@@ -94,14 +98,14 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 
 ## How it works
 
-- `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 640x352, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
+- `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 512x288, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
 - `App/SceneDepth.swift` estimates distances with a second model at 280x168 and removes from the mask what is well behind the person and looks like the room seen there before.
 - `App/Media.swift` plays pictures, GIFs and videos; `App/Layers.swift` keeps the layers.
-- `App/PersonMatte.mlpackage` is the ResNet50 variant of Robust Video Matting without its full-resolution refiner.
+- `App/PersonMatte.mlpackage` is the ResNet50 and `App/PersonMatteFast.mlpackage` the MobileNetV3 variant of Robust Video Matting without its full-resolution refiner.
 - `App/VirtualCameraSink.swift` pushes finished frames into the camera extension's sink stream through CoreMediaIO.
 - Backdrop Camera offers 1080p and 720p. Backdrop works at the resolution the video app picks, and at 720p while only the panel preview is open.
 - `CameraExtension/` is a CoreMediaIO camera extension that forwards those frames to video apps, and shows a dark frame while Backdrop is not running.
 
 ## License
 
-The code is MIT. The depth model, `App/SceneDepth.mlpackage`, is Depth Anything V2 Small, under Apache-2.0. The matting model, `App/PersonMatte.mlpackage`, comes from Robust Video Matting and is under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with it.
+The code is MIT. The depth model, `App/SceneDepth.mlpackage`, is Depth Anything V2 Small, under Apache-2.0. The matting models, `App/PersonMatte.mlpackage` and `App/PersonMatteFast.mlpackage`, come from Robust Video Matting and are under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with them.

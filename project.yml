@@ -59,7 +59,7 @@ targets:
         buildPhase: resources
     settings:
       base:
-        PRODUCT_NAME: Backdrop Local
+        PRODUCT_NAME: Backdrop Studio
         PRODUCT_BUNDLE_IDENTIFIER: com.anetrebskii.backdrop.local
         INFOPLIST_FILE: App/Info.plist
         CODE_SIGN_ENTITLEMENTS: App/BackdropLocal.entitlements

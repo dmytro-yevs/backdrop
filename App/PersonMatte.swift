@@ -2,10 +2,17 @@ import CoreML
 import CoreVideo
 import QuartzCore
 
+enum MatteQuality: String, CaseIterable, Identifiable {
+    case best, fast
+    var id: Self { self }
+    var title: String { self == .best ? "Best" : "Fast" }
+    var model: String { self == .best ? "PersonMatte" : "PersonMatteFast" }
+}
+
 /// Finds the person in each frame with a recurrent matting model. The model remembers earlier frames,
 /// so objects near the person do not jump in and out of the mask. Not thread-safe.
 final class PersonMatte {
-    private static let width = 640, height = 352
+    private static let width = 512, height = 288
     private static let states = ["r1", "r2", "r3", "r4"]
 
     private let model: MLModel
@@ -15,8 +22,8 @@ final class PersonMatte {
     private let scaler = FrameScaler(width: PersonMatte.width, height: PersonMatte.height)
     private let masks = FrameScaler.pool(width: PersonMatte.width, height: PersonMatte.height, format: kCVPixelFormatType_OneComponent16Half)
 
-    init() throws {
-        guard let url = Bundle.main.url(forResource: "PersonMatte", withExtension: "mlmodelc") else { throw CocoaError(.fileNoSuchFile) }
+    init(_ quality: MatteQuality) throws {
+        guard let url = Bundle.main.url(forResource: quality.model, withExtension: "mlmodelc") else { throw CocoaError(.fileNoSuchFile) }
         let configuration = MLModelConfiguration()
         configuration.computeUnits = .cpuAndNeuralEngine
         model = try MLModel(contentsOf: url, configuration: configuration)
@@ -31,8 +38,9 @@ final class PersonMatte {
         memory = blank
     }
 
-    /// The share of the person in each pixel, from 0 to 1, covering the whole frame.
-    func mask(for frame: CVPixelBuffer) -> CVPixelBuffer? {
+    /// The share of the person in each pixel, from 0 to 1, covering the whole frame, and the small copy
+    /// of the frame it was made from.
+    func mask(for frame: CVPixelBuffer) -> (mask: CVPixelBuffer, small: CVPixelBuffer)? {
         let now = CACurrentMediaTime()
         // After a pause the scene may be a different one.
         if now - lastTime > 0.5 { memory = blank }
@@ -45,6 +53,6 @@ final class PersonMatte {
         guard let provider = try? MLDictionaryFeatureProvider(dictionary: features),
               let result = try? model.prediction(from: provider, options: options) else { return nil }
         for state in Self.states { memory[state + "i"] = result.featureValue(for: state + "o") }
-        return mask
+        return (mask, input)
     }
 }

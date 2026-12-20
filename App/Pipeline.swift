@@ -38,7 +38,8 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var softness: Double { didSet { defaults.set(softness, forKey: "softness"); pushSettings() } }
     @Published var blurStrength: Double { didSet { defaults.set(blurStrength, forKey: "blurStrength"); pushSettings() } }
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
-    @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock() } }
+    @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock(); applyFrameRate() } }
+    @Published var matteQuality: MatteQuality { didSet { defaults.set(matteQuality.rawValue, forKey: "matteQuality"); if matteQuality != oldValue { loadMatte() } } }
     @Published var usesDistance: Bool { didSet { defaults.set(usesDistance, forKey: "usesDistance"); pushSettings() } }
     @Published var touchUp: TouchUp { didSet { touchUp.save(in: defaults); pushSettings() } }
     @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); pushSettings() } }
@@ -85,6 +86,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
         touchUp = TouchUp.saved(in: defaults)
+        matteQuality = MatteQuality(rawValue: defaults.string(forKey: "matteQuality") ?? "") ?? .best
         usesDistance = defaults.object(forKey: "usesDistance") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
@@ -96,8 +98,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         output.setSampleBufferDelegate(self, queue: videoQueue)
         layerStack.onChange = { [weak self] _ in self?.pushSettings() }
         // Loading the model takes a moment; frames wait for it, so the real background never shows.
+        let quality = matteQuality
         videoQueue.async {
-            self.matte = try! PersonMatte()
+            self.matte = try! PersonMatte(quality)
             self.depth = try? SceneDepth()
         }
         loadBackground()
@@ -160,7 +163,25 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             self.session.beginConfiguration()
             self.session.sessionPreset = self.preset(for: size)
             self.session.commitConfiguration()
+            self.setCameraRate()
         }
+    }
+
+    private func applyFrameRate() {
+        sessionQueue.async { self.setCameraRate() }
+    }
+
+    /// Cameras may start slower than they can go, for example at 24 fps. Called on `sessionQueue`.
+    private func setCameraRate() {
+        guard let device = (session.inputs.first as? AVCaptureDeviceInput)?.device else { return }
+        lock.lock()
+        let wanted = 1 / frameInterval
+        lock.unlock()
+        let ranges = device.activeFormat.videoSupportedFrameRateRanges.sorted { $0.maxFrameRate < $1.maxFrameRate }
+        guard let range = ranges.first(where: { $0.maxFrameRate > wanted - 0.5 }) ?? ranges.last, (try? device.lockForConfiguration()) != nil else { return }
+        let duration = range.minFrameRate < wanted - 0.5 && range.maxFrameRate > wanted + 0.5 ? CMTime(seconds: 1 / wanted, preferredTimescale: 600) : range.minFrameDuration
+        device.activeVideoMinFrameDuration = duration
+        device.unlockForConfiguration()
     }
 
     private func preset(for size: CGSize) -> AVCaptureSession.Preset {
@@ -176,6 +197,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         sessionQueue.async {
             if want, !self.session.inputs.isEmpty, !self.session.isRunning {
                 self.session.startRunning()
+                self.setCameraRate()
             } else if !want, self.session.isRunning {
                 self.session.stopRunning()
             }
@@ -241,10 +263,20 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
                 ok = true
             }
             self.session.commitConfiguration()
+            if ok { self.setCameraRate() }
             if ok, want, !self.session.isRunning { self.session.startRunning() }
             if !ok {
                 DispatchQueue.main.async { self.cameraState = .noCamera }
             }
+        }
+    }
+
+    private func loadMatte() {
+        let quality = matteQuality
+        // Loaded aside, so the old model keeps working meanwhile.
+        DispatchQueue.global(qos: .userInitiated).async {
+            guard let next = try? PersonMatte(quality) else { return }
+            self.videoQueue.async { self.matte = next }
         }
     }
 
@@ -304,10 +336,13 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         var outputBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPool, &outputBuffer) == kCVReturnSuccess, let outputBuffer else { return }
 
+        var usedMask: CVPixelBuffer?
         if current.effectOn {
             // Without a mask the frame is dropped: showing it would uncover the background.
-            guard let mask = matte?.mask(for: pixelBuffer) else { return }
-            if current.usesDistance { depth?.removeFar(from: mask, frame: pixelBuffer) }
+            compositor.prepare(frame: pixelBuffer, touchUp: current.touchUp)
+            guard let (mask, small) = matte?.mask(for: pixelBuffer) else { return }
+            usedMask = mask
+            if current.usesDistance { depth?.removeFar(from: mask, frame: small) }
             let scale = Float(current.size.width / 1920)
             let background: Compositor.Background
             if current.style == .image, let picture = current.background?.current {
@@ -323,6 +358,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             ciContext.render(frame, to: outputBuffer, bounds: CGRect(origin: .zero, size: current.size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         }
         sink.send(outputBuffer, presentationTime: time)
+        if let usedMask, current.usesDistance { depth?.study(pixelBuffer, mask: usedMask) }
         lastOutput = outputBuffer
 
         frames += 1
