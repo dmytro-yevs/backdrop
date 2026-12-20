@@ -14,7 +14,7 @@ This is a fork of [anetrebskii/backdrop](https://github.com/anetrebskii/backdrop
 ## What is different in this fork
 
 - **A steady mask.** [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) replaces Apple's person segmentation. It remembers earlier frames, so a chair next to you does not blink in and out of the picture when you move.
-- **Cut by distance.** A depth model sees that a coat on the wall is far behind you and keeps it out of your outline, even where it touches you.
+- **Cut by distance.** A depth model sees that a coat on the wall is far behind you. Together with what the room looked like before, this keeps the coat out of your outline even where it touches you.
 - **Lower delay.** The model needs about 12 ms per frame on the Neural Engine instead of 28, so every frame gets its own mask and the mask moves with you.
 - **Lens-like blur.** The background is spread over a disc, so bright spots become soft discs.
 - **GIF and video backgrounds, and layers** behind or in front of you.
@@ -95,7 +95,7 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 ## How it works
 
 - `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 640x352, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
-- `App/SceneDepth.swift` estimates distances with a second model at 280x168 and removes from the mask what is well behind the person.
+- `App/SceneDepth.swift` estimates distances with a second model at 280x168 and removes from the mask what is well behind the person and looks like the room seen there before.
 - `App/Media.swift` plays pictures, GIFs and videos; `App/Layers.swift` keeps the layers.
 - `App/PersonMatte.mlpackage` is the ResNet50 variant of Robust Video Matting without its full-resolution refiner.
 - `App/VirtualCameraSink.swift` pushes finished frames into the camera extension's sink stream through CoreMediaIO.

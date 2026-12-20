@@ -1,13 +1,17 @@
 import CoreML
 import CoreVideo
+import simd
 
-/// Estimates how far things are and takes whatever is well behind the person out of their mask,
-/// such as a coat on the wall that touches their outline. Not thread-safe.
+/// Takes things behind the person out of their mask, such as a coat on the wall that touches their
+/// outline. A thing goes only if it is far away and looks like the background seen there before, so a
+/// raised hand stays even when its distance is misjudged. Not thread-safe.
 final class SceneDepth {
     private static let width = 280, height = 168
 
     private let model: MLModel
     private let scaler = FrameScaler(width: SceneDepth.width, height: SceneDepth.height)
+    /// The room without the person, learned where the mask is empty. Negative where not seen yet.
+    private var room = [SIMD3<Float>](repeating: SIMD3(repeating: -1), count: SceneDepth.width * SceneDepth.height)
 
     init() throws {
         guard let url = Bundle.main.url(forResource: "SceneDepth", withExtension: "mlmodelc") else { throw CocoaError(.fileNoSuchFile) }
@@ -36,6 +40,8 @@ final class SceneDepth {
         let maskWidth = CVPixelBufferGetWidth(mask), maskHeight = CVPixelBufferGetHeight(mask)
         let maskStride = CVPixelBufferGetBytesPerRow(mask) / MemoryLayout<Float16>.size
 
+        let familiar = matchRoom(input, base, maskWidth, maskHeight, maskStride)
+
         var person: [Float] = []
         for y in Swift.stride(from: 0, to: height, by: 2) {
             for x in Swift.stride(from: 0, to: width, by: 2) where base[(y * maskHeight / height) * maskStride + x * maskWidth / width] > 0.9 {
@@ -46,9 +52,9 @@ final class SceneDepth {
         person.sort()
         let own = person[person.count / 2]
         let sample = Swift.stride(from: 0, to: near.count, by: 7).map { near[$0] }.sorted()
-        let room = sample[sample.count / 20]
+        let farthest = sample[sample.count / 20]
         // With nothing much behind the person there is nothing to take out.
-        guard own - room > own * 0.25 else { return }
+        guard own - farthest > own * 0.25 else { return }
 
         // 1 keeps a pixel, 0 removes it. Distance edges are coarse, so the nearest neighbor decides,
         // which leaves hair and fingers alone.
@@ -60,9 +66,9 @@ final class SceneDepth {
                 for j in max(0, y - 2)...min(height - 1, y + 2) {
                     for i in max(0, x - 2)...min(width - 1, x + 2) { nearest = max(nearest, near[j * width + i]) }
                 }
-                let value = min(1, max(0, ((nearest - room) / (own - room) - 0.15) / 0.2))
-                keep[y * width + x] = value
-                if value < 1 { removes = true }
+                let value = min(1, max(0, ((nearest - farthest) / (own - farthest) - 0.35) / 0.2))
+                keep[y * width + x] = max(value, 1 - familiar[y * width + x])
+                if keep[y * width + x] < 1 { removes = true }
             }
         }
         guard removes else { return }
@@ -78,5 +84,34 @@ final class SceneDepth {
                 base[y * maskStride + x] *= Float16(upper * (1 - down) + lower * down)
             }
         }
+    }
+
+    /// How much each pixel looks like the room seen there before, from 0 to 1. Also keeps learning the room.
+    private func matchRoom(_ frame: CVPixelBuffer, _ mask: UnsafeMutablePointer<Float16>, _ maskWidth: Int, _ maskHeight: Int, _ maskStride: Int) -> [Float] {
+        let width = Self.width, height = Self.height
+        var match = [Float](repeating: 0, count: width * height)
+        CVPixelBufferLockBaseAddress(frame, .readOnly)
+        defer { CVPixelBufferUnlockBaseAddress(frame, .readOnly) }
+        guard let pixels = CVPixelBufferGetBaseAddress(frame)?.assumingMemoryBound(to: UInt8.self) else { return match }
+        let stride = CVPixelBufferGetBytesPerRow(frame)
+        for y in 0..<height {
+            for x in 0..<width {
+                let index = y * width + x, pixel = pixels + y * stride + x * 4
+                let color = SIMD3(Float(pixel[0]), Float(pixel[1]), Float(pixel[2]))
+                let known = room[index].x >= 0
+                if known {
+                    let change = abs(color - room[index]).max()
+                    match[index] = 1 - min(1, max(0, (change - 12) / 14))
+                }
+                // Learn only well away from the person, where the mask is empty all around.
+                var covered = false
+                for offset in [(0, 0), (-3, 0), (3, 0), (0, -3), (0, 3)] {
+                    let column = min(width - 1, max(0, x + offset.0)), row = min(height - 1, max(0, y + offset.1))
+                    if mask[(row * maskHeight / height) * maskStride + column * maskWidth / width] > 0.02 { covered = true; break }
+                }
+                if !covered { room[index] = known ? room[index] + (color - room[index]) * 0.1 : color }
+            }
+        }
+        return match
     }
 }
