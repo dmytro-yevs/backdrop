@@ -13,9 +13,8 @@ This is a fork of [anetrebskii/backdrop](https://github.com/anetrebskii/backdrop
 
 ## What is different in this fork
 
-- **A steady mask.** [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) replaces Apple's person segmentation. It remembers earlier frames, so a chair next to you does not blink in and out of the picture when you move.
-- **Cut by distance.** A depth model sees that a coat on the wall is far behind you. Together with what the room looked like before, this keeps the coat out of your outline even where it touches you.
-- **Lower delay.** The mask is made on the Neural Engine while the GPU already cleans and touches up the same frame, so every frame has its own mask and the mask moves with you. Distances are estimated between frames.
+- **Only you, not your chair.** Matting models take a chair behind you for a part of you. Here [Robust Video Matting](https://github.com/PeterL1n/RobustVideoMatting) draws a fine, steady outline, and an object detector, [RF-DETR](https://github.com/roboflow/rf-detr), tells it what is a person and what is furniture. Headphones stay.
+- **Lower delay.** The mask is made on the Neural Engine while the GPU already cleans and touches up the same frame, so every frame has its own mask and the mask moves with you. The detector works in the background and does not hold frames up.
 - **Less noise.** What stands still is averaged over several frames, which removes camera noise without blurring.
 - **Full frame rate.** Cameras that macOS starts at 24 fps are asked for the rate you chose.
 - **Lens-like blur.** The background is spread over a disc, so bright spots become soft discs.
@@ -28,8 +27,7 @@ Time from camera frame to Backdrop Camera on an Apple M4 with 1080p video at 30 
 | Version | Frame rate | Median delay |
 | --- | --- | --- |
 | Original 0.1.11, Balanced, while another copy was running | 27 fps | 45 ms |
-| This fork, Best cutout | 30 fps | 19 ms |
-| This fork, Fast cutout | 30 fps | 11 ms |
+| This fork | 30 fps | 15 ms |
 
 The camera and the video app add their own delay to this.
 
@@ -52,7 +50,6 @@ Requires macOS 14 or later.
 - **Background** is Blur or Media: a picture, GIF or video. Click a thumbnail to use it; **+** adds a file; right-click removes one.
 - **Blur** sets how strong the blur is, or how much your picture or video is blurred.
 - **Edge softness** goes from sharp to soft.
-- **Cutout** is Best, which keeps headphones and other things you wear, or Fast, which has the lowest delay. **My room** appears when there is a compiled model at `~/Library/Application Support/Backdrop/PersonMatte.mlmodelc`: the Fast model trained further on your own recording, so that it knows your chair is not you.
 - **Touch up** smooths skin and adjusts light, warmth, color and sharpness. Eyes, hair and clothes stay sharp.
 - **Layers** puts more pictures, GIFs or videos behind or in front of you. Select a layer to change its size and opacity, and drag it in the preview to move it.
 - **Frame rate** is 15, 24 or 30 fps.
@@ -99,13 +96,13 @@ This fork publishes no releases. With Actions enabled and the secrets below, eve
 ## How it works
 
 - `App/Pipeline.swift` takes each camera frame through `App/PersonMatte.swift`, which finds the person with a Core ML model at 512x288, and `App/Compositor.swift`, which draws the background, the layers and the person with Metal. A frame without a mask is dropped, so the real background never shows.
-- `App/SceneDepth.swift` estimates distances with a second model at 280x168 and removes from the mask what is well behind the person and looks like the room seen there before.
+- `App/PersonFinder.swift` runs RF-DETR Seg Small at 480x264 on some of the frames and corrects the mask of every frame with the answer.
 - `App/Media.swift` plays pictures, GIFs and videos; `App/Layers.swift` keeps the layers.
-- `App/PersonMatte.mlpackage` is the ResNet50 and `App/PersonMatteFast.mlpackage` the MobileNetV3 variant of Robust Video Matting without its full-resolution refiner.
+- `App/PersonMatte.mlpackage` is the MobileNetV3 variant of Robust Video Matting without its full-resolution refiner.
 - `App/VirtualCameraSink.swift` pushes finished frames into the camera extension's sink stream through CoreMediaIO.
 - Backdrop Camera offers 1080p and 720p. Backdrop works at the resolution the video app picks, and at 720p while only the panel preview is open.
 - `CameraExtension/` is a CoreMediaIO camera extension that forwards those frames to video apps, and shows a dark frame while Backdrop is not running.
 
 ## License
 
-The code is MIT. The depth model, `App/SceneDepth.mlpackage`, is Depth Anything V2 Small, under Apache-2.0. The matting models, `App/PersonMatte.mlpackage` and `App/PersonMatteFast.mlpackage`, come from Robust Video Matting and are under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with them.
+The code is MIT. The detector, `App/PersonFinder.mlpackage`, is RF-DETR Seg Small, under Apache-2.0. The matting model, `App/PersonMatte.mlpackage`, comes from Robust Video Matting and is under [GPL-3.0](LICENSE-PersonMatte), which also applies to an app distributed with it.

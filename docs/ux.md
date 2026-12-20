@@ -31,7 +31,7 @@ From top to bottom:
    - Empty library: only the "+" tile, with the caption "Add a picture, GIF or video".
 5. Effect controls, so that everyday changes do not need the Settings window. The preview updates while dragging.
    - "Blur" slider: blur strength, or with selected media how much it is blurred, from sharp (default) to strongly blurred. Hidden while no media is selected.
-   - "Edge softness" slider, "Cutout" (Best, Fast; default Best; also "My room", the default when this Mac has a model trained on its user) and "Cut by distance" switch (default on), which keeps things well behind the person out of their outline. Dimmed while the effect is off.
+   - "Edge softness" slider. Dimmed while the effect is off.
    - "Frame rate" (15, 24, 30).
 6. "Touch up" switch, off by default. On shows sliders: "Smooth skin", "Light", "Warmth" (cool to warm), "Color" and "Sharpness". The blurred room gets the same light and color as the person; a chosen picture or video keeps its own. Dimmed while the effect is off.
 7. Layers: pictures, GIFs or videos on top of the background, the front one first. "+" adds one. Dimmed while the effect is off.
@@ -48,12 +48,12 @@ From top to bottom:
 Standard macOS Settings with three tabs.
 
 - General: Camera picker; "Open at login" switch.
-- Effect: "Replace background" and the same picture controls as the panel: background, blur, edge softness, cutout, cut by distance, frame rate, touch up and layers.
+- Effect: "Replace background" and the same picture controls as the panel: background, blur, edge softness, frame rate, touch up and layers.
 - Camera: Backdrop Camera status, Install or Uninstall. Uninstall asks for confirmation: "Uninstall Backdrop Camera? Video apps using it will lose the picture." with the buttons "Uninstall" (destructive) and "Cancel" (default).
 
 ## Persistence
 
-All choices persist across launches: switch, style, selected image, image blur, camera, frame rate, softness, blur strength, cutout, cut by distance, touch up and layers.
+All choices persist across launches: switch, style, selected image, image blur, camera, frame rate, softness, blur strength, touch up and layers.
 
 ## Permissions
 

@@ -2,7 +2,7 @@ import AppKit
 
 /// A folder where Backdrop keeps its own copies of chosen files.
 struct MediaFolder {
-    static let base = ProcessInfo.processInfo.environment["BACKDROP_LIBRARY"].map { URL(fileURLWithPath: $0) }
+    private static let base = ProcessInfo.processInfo.environment["BACKDROP_LIBRARY"].map { URL(fileURLWithPath: $0) }
         ?? FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0].appendingPathComponent("Backdrop")
 
     let url: URL

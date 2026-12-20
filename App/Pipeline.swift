@@ -22,7 +22,6 @@ private struct RenderSettings {
     var background: Media?
     var layers: [(layer: Layer, media: Media)] = []
     var touchUp = TouchUp()
-    var usesDistance = true
     var size = Pipeline.size720
 }
 
@@ -39,8 +38,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     @Published var blurStrength: Double { didSet { defaults.set(blurStrength, forKey: "blurStrength"); pushSettings() } }
     @Published var backgroundURL: URL? { didSet { defaults.set(backgroundURL?.path, forKey: "background"); loadBackground() } }
     @Published var frameRate: Int { didSet { defaults.set(frameRate, forKey: "frameRate"); lock.lock(); frameInterval = 1 / Double(frameRate); lock.unlock(); applyFrameRate() } }
-    @Published var matteQuality: MatteQuality { didSet { defaults.set(matteQuality.rawValue, forKey: "matteQuality"); if matteQuality != oldValue { loadMatte() } } }
-    @Published var usesDistance: Bool { didSet { defaults.set(usesDistance, forKey: "usesDistance"); pushSettings() } }
     @Published var touchUp: TouchUp { didSet { touchUp.save(in: defaults); pushSettings() } }
     @Published var imageBlur: Double { didSet { defaults.set(imageBlur, forKey: "imageBlur"); pushSettings() } }
     @Published var preview: CGImage?
@@ -60,7 +57,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     private let compositor = try! Compositor(device: MTLCreateSystemDefaultDevice()!)
     private let ciContext = CIContext(mtlDevice: MTLCreateSystemDefaultDevice()!, options: [.cacheIntermediates: false])
     private var matte: PersonMatte?
-    private var depth: SceneDepth?
+    private var finder: PersonFinder?
     let layerStack = LayerStack()
     private let sink = VirtualCameraSink()
     private let lock = NSLock()
@@ -86,9 +83,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         blurStrength = defaults.object(forKey: "blurStrength") as? Double ?? 0.5
         imageBlur = defaults.object(forKey: "imageBlur") as? Double ?? 0
         touchUp = TouchUp.saved(in: defaults)
-        let chosen = MatteQuality(rawValue: defaults.string(forKey: "matteQuality") ?? "") ?? MatteQuality.available[0]
-        matteQuality = MatteQuality.available.contains(chosen) ? chosen : .best
-        usesDistance = defaults.object(forKey: "usesDistance") as? Bool ?? true
         let rate = defaults.object(forKey: "frameRate") as? Int ?? 30
         frameRate = rate
         frameInterval = 1 / Double(rate)
@@ -99,10 +93,9 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         output.setSampleBufferDelegate(self, queue: videoQueue)
         layerStack.onChange = { [weak self] _ in self?.pushSettings() }
         // Loading the model takes a moment; frames wait for it, so the real background never shows.
-        let quality = matteQuality
         videoQueue.async {
-            self.matte = (try? PersonMatte(quality)) ?? (try! PersonMatte(.best))
-            self.depth = try? SceneDepth()
+            self.matte = try! PersonMatte()
+            self.finder = try? PersonFinder()
         }
         loadBackground()
         NotificationCenter.default.addObserver(forName: AVCaptureDevice.wasConnectedNotification, object: nil, queue: .main) { [weak self] _ in self?.refreshCameras() }
@@ -272,15 +265,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         }
     }
 
-    private func loadMatte() {
-        let quality = matteQuality
-        // Loaded aside, so the old model keeps working meanwhile.
-        DispatchQueue.global(qos: .userInitiated).async {
-            guard let next = try? PersonMatte(quality) else { return }
-            self.videoQueue.async { self.matte = next }
-        }
-    }
-
     private func loadBackground() {
         background = backgroundURL.flatMap(MediaFile.open)
         pushSettings()
@@ -288,7 +272,7 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
     }
 
     private func pushSettings() {
-        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, touchUp: touchUp, usesDistance: usesDistance, size: outputSize)
+        let next = RenderSettings(effectOn: effectOn, style: style, softness: softness, blurStrength: blurStrength, imageBlur: imageBlur, background: background, layers: layerStack.visible, touchUp: touchUp, size: outputSize)
         lock.lock()
         settings = next
         lock.unlock()
@@ -337,13 +321,12 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
         var outputBuffer: CVPixelBuffer?
         guard CVPixelBufferPoolCreatePixelBuffer(kCFAllocatorDefault, outputPool, &outputBuffer) == kCVReturnSuccess, let outputBuffer else { return }
 
-        var usedMask: CVPixelBuffer?
         if current.effectOn {
             // Without a mask the frame is dropped: showing it would uncover the background.
             compositor.prepare(frame: pixelBuffer, touchUp: current.touchUp)
             guard let (mask, small) = matte?.mask(for: pixelBuffer) else { return }
-            usedMask = mask
-            if current.usesDistance { depth?.removeFar(from: mask, frame: small) }
+            finder?.look(at: pixelBuffer, small: small)
+            finder?.correct(mask, small: small)
             let scale = Float(current.size.width / 1920)
             let background: Compositor.Background
             if current.style == .image, let picture = current.background?.current {
@@ -359,7 +342,6 @@ final class Pipeline: NSObject, ObservableObject, AVCaptureVideoDataOutputSample
             ciContext.render(frame, to: outputBuffer, bounds: CGRect(origin: .zero, size: current.size), colorSpace: CGColorSpace(name: CGColorSpace.sRGB))
         }
         sink.send(outputBuffer, presentationTime: time)
-        if let usedMask, current.usesDistance { depth?.study(pixelBuffer, mask: usedMask) }
         lastOutput = outputBuffer
 
         frames += 1
